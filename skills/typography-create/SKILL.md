@@ -1,20 +1,25 @@
 ---
 name: typography-create
-description: Create and place polished rich-text headlines, labels, prices, CTAs, and other typography in Image Editor projects. Use when a design needs transparent text layers with chosen font family, size, solid color, per-word linear gradients, bold, italic, underline, strikethrough, wrapping, alignment, safe-zone placement, or PNG/JPEG/PSD delivery.
+description: Create and place polished rich-text headlines, labels, prices, CTAs, and other typography in Image Editor projects. Use when a design needs transparent text layers with searched local/Google fonts, portable fallback families, size, solid color, per-word linear gradients, bold, italic, underline, strikethrough, wrapping, alignment, safe-zone placement, or PNG/JPEG/PSD delivery.
 ---
 
 # Typography Create
 
 Use `text_layer_create` for exact final copy. It renders the text into a separate transparent PNG
-pixel layer and places it in the project; it does not create a native editable Photoshop Type layer.
+preview and retains its editable settings. Solid-fill text exports as a PSD Type layer;
+gradient runs export as named containers of editable Type spans with native gradient effects.
+Spans preserve layout but do not reflow together; longer edits may require adjusting the source canvas.
 
 1. Inspect the brief, approved copy, brand book, design system, canvas, and existing project before
    writing typography. Let the brand system decide type hierarchy, colors, casing, and spacing.
 2. Run `system_preflight`, register the workspace, and create or inspect the `.image-work` project.
    Carry the current `expected_revision` through every mutation.
-3. Represent each independently styled portion as an ordered `runs` item. Keep shared words in the
-   same run; split only where a fill or format changes. Use `sans`, `serif`, or `mono`; do not claim
-   a specific installed typeface beyond those portable families.
+3. If a specific typeface is required, call `font_search` before creating text. Query the desired
+   name with `source: local`, `google`, or `all`; choose an exact returned `font_id`, then place it
+   in the run's `style.font_id`. Never invent an ID, pass a filesystem path, or pass a font URL.
+   Google results are downloaded/cached as a bounded TrueType subset during `text_layer_create`;
+   use `sans`, `serif`, or `mono` when a portable fallback is appropriate. Keep each independently
+   styled portion as an ordered `runs` item and split only where a fill or format changes.
 4. Give every run a `font_size` and exactly one fill: `color` or `gradient`. Colors are
    `#RRGGBB` or `#RRGGBBAA`. A linear gradient needs two to eight strictly increasing stops from
    `0` to `1`; `angle_degrees: 0` reads left-to-right and angles increase clockwise.
@@ -28,7 +33,7 @@ pixel layer and places it in the project; it does not create a native editable P
    alignment rather than relying only on the layer rectangle.
 8. Mark text, prices, logos, and CTAs as critical in `poster_safe_zone_check`. Open the overlay,
    then call `project_validate` before export. Deliver PNG for alpha, JPEG with an explicit
-   flattening background, and PSD when the pixel-layer stack is needed.
+   flattening background, and PSD when the layer stack is needed. Inspect export warnings.
 
 Use separate runs for a single gradient word:
 
@@ -40,7 +45,14 @@ Use separate runs for a single gradient word:
   "y": 128,
   "text": {
     "runs": [
-      {"text": "Summer ", "style": {"font_size": 72, "color": "#111827"}},
+      {
+        "text": "Summer ",
+        "style": {
+          "font_id": "google:9b68aef6bbcc7a584b9dc1cc9b18c283f72a0897cb35e8bf4959f5a919ecf1cc",
+          "font_size": 72,
+          "color": "#111827"
+        }
+      },
       {
         "text": "Sale",
         "style": {
@@ -61,6 +73,9 @@ Use separate runs for a single gradient word:
 }
 ```
 
+The example ID is the `Roboto` result for a `font_search` query; always use the exact ID returned
+by the search response for the family you selected.
+
 Return the created layer ID, position, dimensions, preview/overlay path, exact copy reviewed,
-safe-zone result, project revision, export paths, and warnings. State that PSD text is rasterized
-when that distinction matters to the user.
+safe-zone result, project revision, export paths, and warnings. Explain the editable-span layout for gradient text and report source/font limitations.
+Do not claim native Photoshop rendering or full typography fidelity without native verification.

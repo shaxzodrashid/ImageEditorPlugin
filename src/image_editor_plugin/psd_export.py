@@ -6,10 +6,12 @@ import subprocess
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 from .constants import OPERATION_TIMEOUT_SECONDS
 from .errors import EditorError
+from .models import ErrorDetail
+from .safe_zone import safe_zone_guides
 
 PSD_MAX_DIMENSION = 30_000
 PSD_PORTABLE_BACKEND = "psd-tools"
@@ -26,7 +28,7 @@ PsdBackendPreference = Literal["auto", "portable", "native"]
 
 @dataclass(frozen=True, slots=True)
 class PsdLayerSource:
-    """A validated project pixel layer to encode into a PSD."""
+    """Immutable layer pixels with optional native editable source information."""
 
     source: Path
     name: str
@@ -34,6 +36,10 @@ class PsdLayerSource:
     y: int
     opacity: float
     visible: bool
+    text_content: dict[str, Any] | None = None
+    vector_content: dict[str, Any] | None = None
+    vector_source: str | None = None
+    text_atlas_source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +49,8 @@ class PsdExportResult:
     backend: str
     validation: str
     fallback_from: str | None = None
+    guides: tuple[tuple[int, int], ...] = ()
+    warnings: tuple[str, ...] = ()
 
 
 class PsdExporter:
@@ -59,6 +67,7 @@ class PsdExporter:
         if configured in {"auto", "portable", "native"}:
             resolved = cast(PsdBackendPreference, configured)
         self.preference = resolved
+        self._worker_error: EditorError | None = None
 
     def export(
         self,
@@ -67,6 +76,9 @@ class PsdExporter:
         height: int,
         canvas_background: str,
         layers: list[PsdLayerSource],
+        *,
+        include_safe_zone_guides: bool = True,
+        safe_zone_margin_pixels: int | None = None,
     ) -> PsdExportResult:
         if width > PSD_MAX_DIMENSION or height > PSD_MAX_DIMENSION:
             raise EditorError(
@@ -76,20 +88,40 @@ class PsdExporter:
                 ("Export as PSB when that format is available.",),
             )
 
+        if not include_safe_zone_guides and safe_zone_margin_pixels is not None:
+            raise EditorError(
+                "INVALID_ARGUMENT",
+                "A safe-zone margin requires include_safe_zone_guides=true.",
+                False,
+            )
+        guides = (
+            safe_zone_guides(width, height, safe_zone_margin_pixels)
+            if include_safe_zone_guides
+            and (min(width, height) >= 3 or safe_zone_margin_pixels is not None)
+            else []
+        )
         payload = {
             "output": str(output),
             "width": width,
             "height": height,
             "canvas_background": canvas_background,
             "layers": [{**asdict(layer), "source": str(layer.source)} for layer in layers],
+            "guides": guides,
         }
-        if self._should_try_native():
+        # The optional accelerator only encodes pixels. Never send editable identities to it.
+        if self._should_try_native() and not any(
+            layer.text_content or layer.vector_content for layer in layers
+        ):
             if self._native_probe_succeeds():
                 if self._run_export_worker("image_editor_plugin.native_psd_worker", payload):
-                    return PsdExportResult(PSD_NATIVE_BACKEND, PSD_NATIVE_ROUNDTRIP_TIER)
+                    return PsdExportResult(
+                        PSD_NATIVE_BACKEND, PSD_NATIVE_ROUNDTRIP_TIER, guides=tuple(guides)
+                    )
                 output.unlink(missing_ok=True)
             result = self._run_portable(payload)
-            return PsdExportResult(result.backend, result.validation, PSD_NATIVE_BACKEND)
+            return PsdExportResult(
+                result.backend, result.validation, PSD_NATIVE_BACKEND, result.guides
+            )
         return self._run_portable(payload)
 
     def _should_try_native(self) -> bool:
@@ -104,6 +136,8 @@ class PsdExporter:
 
     def _run_portable(self, payload: dict[str, object]) -> PsdExportResult:
         if not self._run_export_worker("image_editor_plugin.psd_worker", payload):
+            if self._worker_error is not None:
+                raise self._worker_error
             raise EditorError(
                 "EXPORT_FAILED",
                 "Could not create a structurally valid layered PSD with the portable backend.",
@@ -113,12 +147,18 @@ class PsdExporter:
                     "Reduce the canvas or layer dimensions and retry the export.",
                 ),
             )
-        return PsdExportResult(PSD_PORTABLE_BACKEND, PSD_ROUNDTRIP_TIER)
+        guides = cast(list[tuple[int, int]], payload["guides"])
+        return PsdExportResult(
+            PSD_PORTABLE_BACKEND,
+            PSD_ROUNDTRIP_TIER,
+            guides=tuple(guides),
+        )
 
     def _run_export_worker(self, module: str, payload: dict[str, object]) -> bool:
         return self._run_worker(module, payload)
 
     def _run_worker(self, module: str, payload: dict[str, object]) -> bool:
+        self._worker_error = None
         try:
             result = subprocess.run(
                 [sys.executable, "-m", module],
@@ -142,6 +182,14 @@ class PsdExporter:
                 False,
                 ("Restart the plugin and retry the export.",),
             ) from exc
+        if result.returncode != 0:
+            try:
+                detail = ErrorDetail.model_validate(json.loads(result.stdout)["error"])
+                self._worker_error = EditorError(
+                    detail.code, detail.message, detail.retryable, tuple(detail.remediation)
+                )
+            except (ValueError, TypeError, KeyError):
+                pass
         # A SIGILL exits non-zero (commonly 132 on Linux). It is intentionally indistinguishable
         # from other native-worker failures to callers and triggers the portable fallback.
         return result.returncode == 0

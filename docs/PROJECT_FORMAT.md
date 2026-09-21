@@ -16,8 +16,9 @@ logs/
 `manifest.json` is generated from the authoritative Pydantic model and records schema/plugin
 versions, project revision, 8-bit sRGB canvas settings, immutable assets, bottom-to-top
 pixel layers, immutable selections, append-only operations, AI conversations, and exports with
-checksums and provenance. Schema `1.3.0` adds PSD to the export-format enum while retaining the
-prior `1.2.0` selection and asset-role fields.
+checksums and provenance. Schema `1.7.0` includes optional `vector_content` with independently
+painted parts alongside `text_content` on image assets. Older manifests and the existing selection
+and asset-role fields remain supported.
 
 Each selection links one immutable source asset to a same-dimension grayscale mask asset. It
 records the requested/resolved method, execution policy, installed runtime profile, provider
@@ -31,24 +32,46 @@ timestamp. Conversations contain ordered turns and the provider session identifi
 for native continuity. API keys and authorization headers are never project data.
 
 Rich-text assets are deterministic derived PNGs with transparent backgrounds. Their
-`text_layer_create` operation stores the validated ordered text runs (font family, size, solid
-color or gradient, bold, italic, underline, strikethrough, wrapping, alignment, and padding),
-placement, opacity, and Pillow renderer version. The asset is an ordinary image pixel layer after
-creation, so it participates in positioning, transforms, previews, safe-zone checks, and exports.
+`text_layer_create` operation stores the validated ordered text runs (portable font family or a
+`font_id` from `font_search`, size, solid color or gradient, bold, italic, underline,
+strikethrough, wrapping, alignment, and padding), placement, opacity, and Pillow renderer version.
+Each new text asset also retains `text_content`: the complete options, resolved PostScript font
+names, font checksums, original dimensions, scale, and offset. This keeps the text identity tied
+to its immutable preview. Crop changes its viewport offset; resize scales the mapping using the
+actual output dimensions. Identical pixels with different text settings remain distinct assets.
+
+Vector source options contain viewport dimensions, cubic knots with optional control handles,
+open/closed compound paths, even-odd fill, solid/gradient paint, stroke configuration, and optional
+icon identity. Multi-part sources also retain names, paint, opacity and visibility for each part.
+Crop/resize retain the original source plus its scale and offset. Source metadata
+is preserved in the PSD alongside native geometry; it is not a replacement for native paths.
+
+Gradient text also retains `atlas_asset_id` and positioned `fragments` in `text_content`. The
+atlas is an immutable image asset; fragments reference validated atlas rectangles, source run
+indices, glyph bounds and baselines. Glyph masks for gradient spans exclude the gradient paint,
+which is encoded as a native PSD effect. Atlas and text preview files are committed atomically
+with the project. The full source configuration and atlas survive crop/resize unchanged, with
+only their viewport mapping updated. Fonts are not loaded when exporting saved atlases.
 
 The checked-in schema is [project-manifest.schema.json](../schemas/project-manifest.schema.json).
 Derived identity hashes the input checksum, resolved parameters, engine name, and engine version.
 
-PSD delivery exports retain the current canonical raster-layer stack: each layer name, order,
-integer position (including negative offsets), opacity, visibility, and alpha are written as a PSD
-pixel layer. A nontransparent canvas background is written as a bottom `Canvas Background` pixel
-layer. The PSD record stores `layered: true`, the actual `backend`, `validation`, and an optional
-`native_fallback_from` only after the staged file is structurally reopened. The required portable
-backend is `psd-tools` with `validation: psd-tools-roundtrip`; optional PhotoshopAPI acceleration
-is child-process-only and may fall back safely. It never represents native text, smart objects,
-groups, layer masks, filters, non-normal blending, or PSB; those features are not silently
-flattened into a PSD. PSD records also do not attest to native Adobe Photoshop or third-party-reader
-compatibility.
+PSD delivery exports preserve names, order, positions, opacity, visibility, and exact RGBA
+preview pixels. Solid-fill text assets become Type layers with character styles and paragraph
+settings. Cropped text adds a viewport mask. Raster images retain their cropped pixels. Text
+containing gradient runs uses a named container of native Type spans and gradient effects; all
+original settings remain in the project. Vector assets retain paths and paint in `vector_content` and export
+as native shape layers. Named vector icons also retain `kind=icon` and `icon_name` in project
+content and PSD layer metadata. Multi-part icons and unevenly resized strokes export as embedded
+PSDs containing native vector layers; outer transforms and viewport masks preserve their geometry. The merged PSD preview preserves transparency and is independent of optional compositors.
+
+Older text assets can be recovered from operation history only if their original render checksum
+matches using the currently installed fonts. A mismatch fails export instead of inventing a font.
+The staged file is reopened before atomic commit, and export records store the backend, validator,
+optional native fallback, warnings, and safe-zone guide positions. Guides use the same geometry as
+`poster_safe_zone_check`; they are nonprinting resources and do not alter layer pixels.
+Native Adobe Photoshop rendering and text editing have not been verified. See
+[PSD layer fidelity](PSD_LAYER_FIDELITY.md) for the current implementation and acceptance gaps.
 
 Normal previews use `preview-r<revision>.png`. Safe-zone reviews use
 `safe-zone-r<revision>-t<top>-r<right>-b<bottom>-l<left>.png`. Both are derived, replaceable views that do not increment

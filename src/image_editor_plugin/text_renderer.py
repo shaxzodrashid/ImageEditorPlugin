@@ -1,17 +1,29 @@
 from __future__ import annotations
 
 import math
+import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
+from fontTools.ttLib import TTFont  # type: ignore[import-untyped]
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 from PIL import __version__ as PILLOW_VERSION
 
 from .constants import MAX_DECODED_PIXELS, MAX_DIMENSION
 from .errors import EditorError, invalid
-from .models import RichTextLayerOptions, RichTextStyle, TextFontFamily, TextGradientStop
+from .files import sha256_file
+from .font_service import FontService
+from .models import (
+    ResolvedTextFont,
+    RichTextLayerOptions,
+    RichTextStyle,
+    TextAssetContent,
+    TextFontFamily,
+    TextFragment,
+    TextGradientStop,
+)
 
 RENDERER_NAME = "Pillow"
 RENDERER_VERSION = PILLOW_VERSION
@@ -21,6 +33,9 @@ RENDERER_VERSION = PILLOW_VERSION
 class RenderedText:
     width: int
     height: int
+    content: TextAssetContent
+    fragments: list[TextFragment] = field(default_factory=list)
+    atlas: Image.Image | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +44,7 @@ class _Token:
     style: RichTextStyle
     font: ImageFont.FreeTypeFont
     advance: int
+    run_index: int
 
 
 @dataclass(slots=True)
@@ -49,6 +65,9 @@ class _Line:
 class RichTextRenderer:
     """Render validated rich text to a transparent, portable PNG asset."""
 
+    def __init__(self, fonts: FontService | None = None) -> None:
+        self.fonts = fonts or FontService()
+
     def render(self, options: RichTextLayerOptions, output: Path) -> RenderedText:
         lines = self._layout(options)
         padding = options.padding
@@ -56,14 +75,16 @@ class RichTextRenderer:
         content_height = sum(
             max(1, math.ceil((line.ascent + line.descent) * options.line_spacing)) for line in lines
         )
-        width = content_width + padding * 2
-        height = content_height + padding * 2
+        width = max(1, content_width + padding * 2)
+        height = max(1, content_height + padding * 2)
         if width > MAX_DIMENSION or height > MAX_DIMENSION:
             raise invalid(f"Rendered text dimensions cannot exceed {MAX_DIMENSION} pixels.")
         if width * height > MAX_DECODED_PIXELS:
             raise invalid("Rendered text exceeds the 100 million decoded-pixel limit.")
 
         canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        capture_fragments = any(run.style.gradient is not None for run in options.runs)
+        fragment_images: list[tuple[TextFragment, Image.Image]] = []
         top = padding
         for line in lines:
             available = content_width - line.width
@@ -82,32 +103,90 @@ class RichTextRenderer:
                 )
                 draw.text((cursor, baseline), token.text, font=token.font, fill=255, anchor="ls")
                 self._draw_decorations(draw, cursor, baseline, token)
-                self._composite_fill(
+                painted = self._composite_fill(
                     canvas,
                     mask,
                     token.style,
                     (left, upper, max(1, right - left), max(1, lower - upper)),
                 )
+                bounds = mask.getbbox()
+                if bounds is None and capture_fragments and token.text.strip():
+                    empty_x = min(max(0, cursor), width - 1)
+                    empty_y = min(max(0, baseline), height - 1)
+                    bounds = (empty_x, empty_y, empty_x + 1, empty_y + 1)
+                if capture_fragments and bounds is not None:
+                    fragment = TextFragment(
+                        text=token.text,
+                        run_index=token.run_index,
+                        x=bounds[0],
+                        y=bounds[1],
+                        width=bounds[2] - bounds[0],
+                        height=bounds[3] - bounds[1],
+                        cursor_x=cursor,
+                        baseline=baseline,
+                        gradient_bounds=(
+                            int(left),
+                            int(upper),
+                            max(1, int(right - left)),
+                            max(1, int(lower - upper)),
+                        ),
+                    )
+                    if token.style.gradient is not None:
+                        cached = Image.new("RGBA", (fragment.width, fragment.height), "white")
+                        cached.putalpha(mask.crop(bounds))
+                    else:
+                        cached = painted.crop(bounds)
+                    fragment_images.append((fragment, cached))
                 cursor += token.advance
             top += max(1, math.ceil((line.ascent + line.descent) * options.line_spacing))
 
         output.parent.mkdir(parents=True, exist_ok=True)
         canvas.save(output, format="PNG", optimize=False)
-        return RenderedText(width, height)
+        fonts = []
+        for run in options.runs:
+            font = self._font(run.style, run.text)
+            with TTFont(font.path, fontNumber=font.index, lazy=True) as face:
+                postscript_name = face["name"].getDebugName(6)
+            if not postscript_name:
+                raise invalid("The selected font has no PostScript name for editable text export.")
+            family, style = font.getname()
+            if not isinstance(font.path, (str, bytes, os.PathLike)):
+                raise invalid("Editable text requires a file-backed font.")
+            fonts.append(
+                ResolvedTextFont(
+                    postscript_name=postscript_name,
+                    family=family or postscript_name,
+                    style=style or "Regular",
+                    sha256=sha256_file(Path(os.fsdecode(font.path))),
+                )
+            )
+        fragments, atlas = _pack_fragments(fragment_images)
+        return RenderedText(
+            width,
+            height,
+            TextAssetContent(
+                options=options.model_copy(deep=True),
+                fonts=fonts,
+                width=width,
+                height=height,
+            ),
+            fragments,
+            atlas,
+        )
 
     def _layout(self, options: RichTextLayerOptions) -> list[_Line]:
         if not "".join(run.text for run in options.runs).strip():
             raise invalid("Rich text must contain at least one non-whitespace character.")
         lines: list[_Line] = []
         current = _Line([])
-        for run in options.runs:
-            font = self._font(run.style)
+        for run_index, run in enumerate(options.runs):
+            font = self._font(run.style, run.text)
             for piece in re.findall(r"[^\s]+|[ \t]+|\r?\n", run.text):
                 if piece in {"\n", "\r\n"}:
                     lines.append(current)
                     current = _Line([])
                     continue
-                token = _Token(piece, run.style, font, math.ceil(font.getlength(piece)))
+                token = _Token(piece, run.style, font, math.ceil(font.getlength(piece)), run_index)
                 is_space = piece.isspace()
                 if is_space and not current.tokens:
                     continue
@@ -138,7 +217,7 @@ class RichTextRenderer:
             lines.append(current)
         for line in lines:
             if not line.tokens:
-                fallback = self._font(options.runs[0].style)
+                fallback = self._font(options.runs[0].style, options.runs[0].text)
                 ascent, descent = fallback.getmetrics()
                 line.ascent, line.descent = ascent, descent
         return lines
@@ -160,7 +239,7 @@ class RichTextRenderer:
         mask: Image.Image,
         style: RichTextStyle,
         gradient_bounds: tuple[float, float, float, float],
-    ) -> None:
+    ) -> Image.Image:
         if style.gradient is None:
             assert style.color is not None
             color = _rgba(style.color)
@@ -176,9 +255,12 @@ class RichTextRenderer:
             )
             fill.putalpha(ImageChops.multiply(fill.getchannel("A"), mask))
         canvas.alpha_composite(fill)
+        return fill
 
-    @staticmethod
-    def _font(style: RichTextStyle) -> ImageFont.FreeTypeFont:
+    def _font(self, style: RichTextStyle, text: str) -> ImageFont.FreeTypeFont:
+        selected = self.fonts.font_for_style(style, text)
+        if selected is not None:
+            return selected
         for candidate in _font_candidates(style.font_family, style.bold, style.italic):
             try:
                 return ImageFont.truetype(candidate, style.font_size)
@@ -190,6 +272,34 @@ class RichTextRenderer:
             False,
             ("Install DejaVu fonts or an equivalent system sans, serif, and monospace font.",),
         )
+
+
+def _pack_fragments(
+    images: list[tuple[TextFragment, Image.Image]],
+) -> tuple[list[TextFragment], Image.Image | None]:
+    if not images:
+        return [], None
+    area = sum((image.width + 1) * (image.height + 1) for _, image in images)
+    width = min(
+        MAX_DIMENSION, max(max(image.width for _, image in images), math.ceil(math.sqrt(area)))
+    )
+    fragments: list[TextFragment] = []
+    x = y = row_height = 0
+    for fragment, image in images:
+        if x and x + image.width > width:
+            x = 0
+            y += row_height + 1
+            row_height = 0
+        fragments.append(fragment.model_copy(update={"atlas_x": x, "atlas_y": y}))
+        x += image.width + 1
+        row_height = max(row_height, image.height)
+    height = y + row_height
+    if height > MAX_DIMENSION or width * height > MAX_DECODED_PIXELS:
+        raise invalid("Text fragment atlas exceeds the image resource limits.")
+    atlas = Image.new("RGBA", (width, height))
+    for fragment, (_, image) in zip(fragments, images, strict=True):
+        atlas.paste(image, (fragment.atlas_x, fragment.atlas_y))
+    return fragments, atlas
 
 
 def _font_candidates(family: TextFontFamily, bold: bool, italic: bool) -> tuple[str, ...]:
@@ -224,9 +334,7 @@ def _rgba(value: str) -> tuple[int, int, int, int]:
     hex_value = value.removeprefix("#")
     if len(hex_value) == 6:
         hex_value += "FF"
-    red, green, blue, alpha = (
-        int(hex_value[index : index + 2], 16) for index in range(0, 8, 2)
-    )
+    red, green, blue, alpha = (int(hex_value[index : index + 2], 16) for index in range(0, 8, 2))
     return red, green, blue, alpha
 
 

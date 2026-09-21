@@ -64,18 +64,30 @@ See [AI provider configuration](docs/AI_PROVIDERS.md) for the full model and opt
 
 The plugin accepts PNG and JPEG, uses ordered normal-blend pixel layers and immutable selection
 masks on an 8-bit sRGB canvas, and exports PNG, explicitly flattened JPEG, or a layered 8-bit RGB
-PSD. `text_layer_create` deterministically renders styled runs into a separate transparent PNG
-layer: use solid-color and gradient runs in the same sentence, with portable font, size, bold,
-italic, underline, and strikethrough controls. PSD export preserves the current project's pixel-
-layer names, bottom-to-top order, positions
+PSD. `font_search` finds installed local font families and Google Fonts. Pass a returned opaque
+`font_id` to `text_layer_create` to render a selected face; Google Fonts are downloaded as a
+bounded, cached TrueType glyph subset only when the text layer is created. `text_layer_create`
+deterministically renders styled runs into a separate transparent PNG layer: use solid-color and
+gradient runs in the same sentence, with portable font or selected `font_id`, size, bold, italic,
+underline, and strikethrough controls. Text assets retain their full settings and resolved font
+identities. Solid-fill text exports as Type layers; mixed-gradient text uses named containers of
+editable Type spans and gradient effects. Saved glyph atlases allow export without installed
+fonts; receiving editors still need matching fonts to edit faithfully. Spans retain the original
+layout and do not reflow together. PSD exports include nonprinting safe-zone
+guides by default and preserve layer names, bottom-to-top order, positions
 (including negative offsets), opacity, visibility, alpha, and an opaque canvas background when
 present. The required `psd-tools` backend creates and structurally reopens each staged 8-bit
 RGB+alpha PSD before atomic commit. Its actual backend and validator are recorded in export
 provenance. PhotoshopAPI is an optional acceleration backend only; it is probe/run in an isolated
 child and any unavailable or CPU-incompatible native worker safely falls back to `psd-tools`.
-Linux is portable-first unless `IMAGE_EDITOR_PSD_BACKEND=native` is explicitly set. Native Adobe
-Photoshop and third-party reader compatibility are not verified. PSB, editable per-layer masks,
-groups, filters, undo/redo, and background jobs remain deferred.
+Linux is portable-first unless `IMAGE_EDITOR_PSD_BACKEND=native` is explicitly set. The user confirmed successful manual
+review by their graphic designer; the automated Photoshop 27.8 gate has not run here. `vector_layer_create` preserves cubic paths, compound
+holes, fills, gradients, strokes, and named vector-icon identity in native PSD shape layers.
+Selected Type and shape fixtures have also been opened and edited in Photopea. Designer
+acceptance is user-reported; it is separate from automated native verification. Multicolor icons and unevenly resized strokes
+preserve their source vectors inside embedded PSDs; double-click the container to edit them.
+PSB, general mask authoring, general project groups, filters,
+undo/redo, and background jobs remain pending. See [PSD layer fidelity](docs/PSD_LAYER_FIDELITY.md).
 
 Native Photoshop compatibility has a dedicated opt-in release gate. On an idle licensed Windows
 host with Photoshop **27.8**, run the following in PowerShell:

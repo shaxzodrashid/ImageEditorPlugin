@@ -31,6 +31,7 @@ from .constants import (
 )
 from .engine import ImageMagickEngine
 from .envelopes import run_enveloped
+from .font_service import FontService
 from .image_search import OpenAIImageSearchService
 from .models import (
     AIImageOptions,
@@ -39,6 +40,7 @@ from .models import (
     AspectPolicy,
     ContentPolicy,
     ExecutionPolicy,
+    FontSearchOptions,
     ImageFormat,
     ImageSearchOptions,
     LayerDecompositionOptions,
@@ -47,12 +49,14 @@ from .models import (
     RichTextLayerOptions,
     SelectionMethod,
     TransformTarget,
+    VectorLayerOptions,
 )
 from .project import ProjectService
 from .providers import ProviderRegistry
 from .providers.http import HttpProviderClient
 from .psd_export import PSD_COMPATIBILITY_WARNING
 from .security import WorkspaceRegistry, relative_to_root
+from .text_renderer import RichTextRenderer
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True)
 OPEN_WORLD_READ = ToolAnnotations(
@@ -82,7 +86,8 @@ mcp = FastMCP(
 )
 registry = WorkspaceRegistry()
 engine = ImageMagickEngine()
-projects = ProjectService(registry, engine)
+font_service = FontService()
+projects = ProjectService(registry, engine, text_renderer=RichTextRenderer(font_service))
 provider_http = HttpProviderClient()
 providers = ProviderRegistry.default(provider_http)
 ai = AIService(projects, providers)
@@ -155,16 +160,22 @@ def system_capabilities() -> dict[str, Any]:
                     "masked AI editing where supported",
                     "Qwen semantic layer decomposition",
                     "OpenAI web-grounded image search",
+                    "installed and Google Fonts search",
                     "rich text to transparent PNG layer",
+                    "PSD Type layers for solid-fill rich text",
+                    "editable gradient-text spans with saved glyph atlases",
+                    "editable vector shapes and named vector icons",
+                    "nonprinting PSD safe-zone guides",
                 ],
                 "deferred": [
                     "PSB",
-                    "editable per-layer masks",
-                    "groups",
+                    "general per-layer mask authoring",
+                    "general project groups",
                     "filters",
                     "undo/redo",
                     "asynchronous jobs",
-                    "native editable Photoshop type layers",
+
+                    "native Photoshop rendering acceptance",
                 ],
                 "background_removal": {
                     "local_only": True,
@@ -218,6 +229,30 @@ def ai_model_catalog() -> dict[str, Any]:
             }
         }
     )
+
+
+@mcp.tool(annotations=OPEN_WORLD_READ)
+def font_search(query: str, options: FontSearchOptions | None = None) -> dict[str, Any]:
+    """Search installed fonts and Google Fonts; use a returned font_id in a text run to apply it."""
+
+    def action() -> dict[str, Any]:
+        selected_options = options or FontSearchOptions()
+        results = font_service.search(query, selected_options)
+        return {
+            "outputs": {
+                "query": query.strip(),
+                "source": selected_options.source.value,
+                "result_count": len(results),
+                "results": results,
+                "application": (
+                    "Set text.runs[].style.font_id to an exact result font_id. Local font IDs use "
+                    "installed families; Google IDs download/cache the requested TrueType glyph "
+                    "subset when text_layer_create runs."
+                ),
+            }
+        }
+
+    return run_enveloped(action)
 
 
 @mcp.tool(annotations=OPEN_WORLD_READ)
@@ -603,8 +638,9 @@ def text_layer_create(
     """Render styled text to a transparent PNG asset and add it as a separately positionable layer.
 
     Text is supplied as ordered runs, so a whole sentence can use a solid fill while one word uses
-    a linear gradient. Each run controls portable font family, size, solid color or gradient, bold,
-    italic, underline, and strikethrough. The resulting layer remains raster text in PSD exports.
+    a linear gradient. Each run controls a portable font family or a font_id returned by
+    font_search, size, solid color or gradient, bold, italic, underline, and strikethrough.
+    Solid-fill paragraphs export as Type layers; gradient text uses positioned editable Type spans.
     """
 
     def action() -> dict[str, Any]:
@@ -613,6 +649,45 @@ def text_layer_create(
             project_path,
             name,
             text,
+            x,
+            y,
+            opacity,
+            expected_revision,
+        )
+        return {
+            "project_id": manifest.project_id,
+            "revision": manifest.revision,
+            "operation_id": operation.id,
+            "outputs": {"asset": asset, "layer": layer, "operation": operation},
+        }
+
+    return run_enveloped(action)
+
+
+@mcp.tool(annotations=WRITE)
+def vector_layer_create(
+    workspace_id: str,
+    project_path: str,
+    name: str,
+    vector: VectorLayerOptions,
+    expected_revision: int,
+    x: int = 0,
+    y: int = 0,
+    opacity: float = 1.0,
+) -> dict[str, Any]:
+    """Create editable cubic paths with fill/stroke settings and shape or named icon identity.
+
+    Supply paths with one paint, or named parts for multicolor shapes/icons. Knots carry anchors
+    and optional preceding/leaving controls. PSD preserves native vector paths; multi-part icons
+    and uneven stroke scaling use embedded editable vector documents.
+    """
+
+    def action() -> dict[str, Any]:
+        manifest, asset, layer, operation = projects.create_vector_layer(
+            workspace_id,
+            project_path,
+            name,
+            vector,
             x,
             y,
             opacity,
@@ -896,8 +971,10 @@ def export_psd(
     expected_revision: int,
     overwrite: bool = False,
     metadata_policy: MetadataPolicy = MetadataPolicy.STRIP,
+    include_safe_zone_guides: bool = True,
+    safe_zone_margin_pixels: int | None = None,
 ) -> dict[str, Any]:
-    """Atomically export the current pixel-layer stack as an 8-bit RGB PSD."""
+    """Export PSD with editable text, vector sources and nonprinting safe-zone guides."""
 
     def action() -> dict[str, Any]:
         manifest, record = projects.export(
@@ -908,13 +985,15 @@ def export_psd(
             expected_revision,
             overwrite,
             metadata_policy=metadata_policy,
+            include_safe_zone_guides=include_safe_zone_guides,
+            safe_zone_margin_pixels=safe_zone_margin_pixels,
         )
         return {
             "project_id": manifest.project_id,
             "revision": manifest.revision,
             "operation_id": manifest.operations[-1].id,
             "outputs": {"export": record},
-            "warnings": [PSD_COMPATIBILITY_WARNING],
+            "warnings": [PSD_COMPATIBILITY_WARNING, *record.parameters.get("warnings", [])],
         }
 
     return run_enveloped(action)

@@ -1,6 +1,48 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 - 2026-09-21
+
+- Record user-confirmed graphic designer acceptance of the PSD review pack. The automated
+  Photoshop 27.8 gate remains unrun on the development host.
+
+- Preserve non-Latin and supplementary Unicode PSD layer names using the Unicode name block.
+- Add a reproducible PSD review pack with six labeled checks and a colleague checklist.
+
+- Export mixed-gradient text as positioned native Type spans with editable gradient effects inside
+  a named container. Preserve full paragraph settings and layout without promising joint reflow.
+- Save immutable glyph atlases with text (schema 1.7); export and crop/resize no longer depend on
+  installed fonts. Roll back atlas/preview files together on commit failure.
+- Remove gradient-text raster fallback. Legacy font/layout mismatches produce an actionable
+  `TEXT_SOURCE_UNAVAILABLE` error through the isolated worker.
+- Extend native acceptance to edit gradient Type contents and verify before/after rendered pixels.
+
+- Preserve unevenly scaled strokes using embedded PSDs containing their original native vector
+  geometry and styles, with an exact outer transform and crop mask; remove the width approximation.
+- Add independently painted vector `parts` for multicolor icons, including names, order, opacity
+  and visibility. Separate instances have independent embedded source identities (schema 1.6).
+- Verify embedded-vector editing and independent multicolor-icon instances in Photopea and add
+  embedded-source editing to the opt-in Photoshop acceptance gate.
+
+- Add `vector_layer_create` for native PSD paths, solid/linear-gradient fills, compound holes,
+  configurable strokes, and named vector-icon identity; retain sources through crop/resize.
+- Anchor vector gradients to source geometry with linear interpolation and independent fill alpha.
+  Unevenly scaled strokes now use editable embedded vector sources.
+- Write and validate the PSD merged preview directly, including the signed-layer-count alpha
+  marker, without requiring an optional vector compositor.
+- Add an opt-in Photoshop gate for editing text, resizing a vector icon, and checking guides.
+
+- Retain complete text identity and resolved font fingerprints in schema 1.4 assets; preserve
+  crop/resize mappings and recover older text only after a matching render checksum.
+- Export solid-fill text as portable PSD Type layers with styles, paragraph settings, and crop
+  viewport masks. Gradient text now uses editable spans; manual graphic designer review is now confirmed by the user.
+- Add nonprinting PSD safe-zone guides with shared preview geometry and export readback.
+- Fix PSD pixel validation to compare RGB channels even when alpha values are identical.
+
+- Add read-only `font_search` for installed local font families and Google Fonts. Its opaque,
+  provider-scoped `font_id` can be supplied per rich-text run; local faces are resolved from the
+  installed catalog and Google Fonts are downloaded as bounded cached TrueType glyph subsets.
+- Preserve the portable `sans`/`serif`/`mono` fallback while documenting the search-then-apply
+  typography workflow and rejecting arbitrary font paths and URLs.
 
 ## 0.8.0 - 2026-08-01
 

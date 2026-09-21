@@ -26,6 +26,8 @@ EXPECTED = {
     "background_remove",
     "layer_add",
     "text_layer_create",
+    "vector_layer_create",
+    "font_search",
     "transform_crop",
     "transform_resize",
     "transform_position",
@@ -54,6 +56,17 @@ async def smoke() -> None:
         names = {tool.name for tool in catalog.tools}
         if names != EXPECTED:
             raise RuntimeError(f"Unexpected MCP catalog: {sorted(names)}")
+        psd_schema = next(tool.inputSchema for tool in catalog.tools if tool.name == "export_psd")
+        psd_properties = psd_schema["properties"]
+        if psd_properties["include_safe_zone_guides"]["default"] is not True:
+            raise RuntimeError("PSD export did not expose default safe-zone guides")
+        if "safe_zone_margin_pixels" not in psd_properties:
+            raise RuntimeError("PSD export did not expose custom safe-zone margins")
+        vector_schema = next(
+            tool.inputSchema for tool in catalog.tools if tool.name == "vector_layer_create"
+        )
+        if "parts" not in vector_schema["$defs"]["VectorLayerOptions"]["properties"]:
+            raise RuntimeError("Vector authoring did not expose independently painted parts")
         result = await session.call_tool("system_preflight", {})
         if result.isError:
             raise RuntimeError("system_preflight returned an MCP protocol error")

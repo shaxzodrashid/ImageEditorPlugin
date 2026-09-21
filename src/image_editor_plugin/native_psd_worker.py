@@ -13,6 +13,11 @@ import numpy as np
 import photoshopapi as psapi  # type: ignore[import-not-found]
 from numpy.typing import NDArray
 from PIL import Image, ImageColor
+from psd_tools import PSDImage
+
+from .psd_worker import _ExpectedLayer as _ExpectedPixelLayer
+from .psd_worker import _set_guides, _validate_guides
+from .psd_worker import _validate as _validate_pixels
 
 PSD_MAX_BYTES = 2 * 1024**3 - 1
 
@@ -26,6 +31,7 @@ class _ExpectedLayer:
     height: int
     opacity: int
     visible: bool
+    image: Image.Image
 
 
 def main() -> int:
@@ -61,7 +67,18 @@ def _write_and_validate(payload: dict[str, Any]) -> None:
                 color_mode=color_mode,
             )
         )
-        expected.append(_ExpectedLayer("Canvas Background", 0, 0, width, height, 255, True))
+        expected.append(
+            _ExpectedLayer(
+                "Canvas Background",
+                0,
+                0,
+                width,
+                height,
+                255,
+                True,
+                Image.new("RGBA", (width, height), background),
+            )
+        )
 
     for source in layers:
         path = Path(cast(str, source["source"]))
@@ -87,13 +104,30 @@ def _write_and_validate(payload: dict[str, Any]) -> None:
             )
         )
         expected.append(
-            _ExpectedLayer(name, x, y, image.width, image.height, int(opacity * 255), visible)
+            _ExpectedLayer(
+                name, x, y, image.width, image.height, int(opacity * 255), visible, image
+            )
         )
 
     document.write(output)
+    guides = [tuple(item) for item in payload.get("guides", [])]
+    if guides:
+        portable_document = PSDImage.open(output)
+        _set_guides(portable_document, guides)
+        portable_document.save(output)
     if output.stat().st_size > PSD_MAX_BYTES:
         raise ValueError("PSD exceeds file-size limit")
     _validate(output, width, height, expected)
+    _validate_pixels(
+        output,
+        width,
+        height,
+        [
+            _ExpectedPixelLayer(item.name, item.x, item.y, item.image, item.opacity, item.visible)
+            for item in expected
+        ],
+    )
+    _validate_guides(output, guides)
 
 
 def _validate(output: Path, width: int, height: int, expected: list[_ExpectedLayer]) -> None:

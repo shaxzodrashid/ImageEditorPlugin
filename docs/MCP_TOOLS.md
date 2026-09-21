@@ -9,6 +9,7 @@ All tools return one envelope with `ok`, `job_id: null`, identifiers, `outputs`,
 | `system_capabilities` | Lists implemented features, deferred work, and limits |
 | `ai_model_catalog` | Lists model IDs, operations, formats, limits, and credential names |
 | `image_search` | Finds current source-attributed images through OpenAI hosted web search |
+| `font_search` | Finds installed local font families and Google Fonts for text layers |
 | `workspace_register` | Authorizes one session-local filesystem root |
 | `ai_generate_image` | Generates candidates and starts a provenance-linked conversation |
 | `ai_edit_image` | Edits one or more immutable assets, optionally with a supported mask |
@@ -22,7 +23,8 @@ All tools return one envelope with `ok`, `job_id: null`, identifiers, `outputs`,
 | `object_select` | Creates a local immutable foreground selection and mask |
 | `background_remove` | Applies a new/existing selection and creates a transparent cutout |
 | `layer_add` | Adds a topmost pixel layer |
-| `text_layer_create` | Renders rich text to a transparent PNG and adds it as a topmost pixel layer |
+| `text_layer_create` | Creates rich text with an immutable PNG preview and retained text identity |
+| `vector_layer_create` | Creates an editable shape or named vector icon with an immutable PNG preview |
 | `transform_crop` | Crops one layer or document bounds |
 | `transform_resize` | Resizes one layer or a document |
 | `transform_position` | Sets integer top-left layer coordinates |
@@ -35,12 +37,70 @@ Every project tool requires `workspace_id` and workspace-relative `project_path`
 Mutations require `expected_revision`; stale callers receive `CONFLICT`. Document resize
 requires `content_policy: scale_all | canvas_only`. JPEG requires an explicit background.
 
-`text_layer_create` accepts ordered `runs`, each with a portable `font_family` (`sans`, `serif`,
-or `mono`), `font_size`, exactly one solid `color` or linear `gradient`, and `bold`, `italic`,
-`underline`, and `strikethrough` controls. A gradient uses 2-8 ordered stops with positions from
-0 to 1; angle 0 is left-to-right and increases clockwise. The renderer writes one transparent
-PNG asset, then immediately adds it as a normal-blend layer at `x` and `y`, with optional opacity.
-It supports a solid sentence plus a gradient word by making them separate runs:
+`vector_layer_create` takes `workspace_id`, `project_path`, `name`, `vector`,
+`expected_revision`, and optional `x=0`, `y=0`, `opacity=1`. It returns the immutable preview
+asset, positioned layer and operation, with the incremented project revision. For example,
+the `vector` below creates an editable close icon:
+
+```json
+{
+  "width": 120,
+  "height": 120,
+  "kind": "icon",
+  "icon_name": "close",
+  "fill": null,
+  "stroke": {"color": "#111111", "width": 8, "cap": "round"},
+  "paths": [
+    {"closed": false, "knots": [{"anchor": {"x": 20, "y": 20}}, {"anchor": {"x": 100, "y": 100}}]},
+    {"closed": false, "knots": [{"anchor": {"x": 20, "y": 100}}, {"anchor": {"x": 100, "y": 20}}]}
+  ]
+}
+```
+
+Paths use viewport-local pixel coordinates and even-odd filling. Each knot has an `anchor` and
+optional `preceding`/`leaving` cubic control points; omitted controls coincide with the anchor.
+Use `kind=shape` (default) without `icon_name` for ordinary shapes. Use either `paths` with one
+paint configuration, or `parts` for a multicolor icon or illustration.
+Each part has `name`, `paths`, `fill`/`gradient`, optional `stroke`, `opacity=1`, and `visible=true`.
+Parts are ordered bottom-to-top and share the outer viewport. Configure paints on the parts;
+the container must not also specify paths, gradient, stroke, or a nondefault fill. Up to 64 parts
+are accepted, with a combined preview budget of 100 million pixels and 4096 knots total.
+Arbitrary SVG import remains outside this API.
+Colors are `#RRGGBB` or `#RRGGBBAA`. Fill defaults to black; set `fill=null` when selecting a
+`gradient` (the same stops/angle contract as text) or making a stroke-only shape. At least one
+fill or stroke is required. Stroke settings include positive `width` (up to 1024 pixels),
+`cap=butt|round|square`, `join=miter|round|bevel`, `miter_limit` (1–100), an even-length
+`dash` array of positive pixel dash/gap pairs, and signed `dash_offset`. Strokes are centered.
+Limits are 128 subpaths per painted part, 2048 knots per path, 4096 knots total, and a combined
+100-million-pixel budget for all part previews.
+SVG preview generation uses only validated geometry/paint; no arbitrary markup or URLs are accepted.
+
+PSD export preserves native paths, gradients, stroke settings and the full source/icon metadata.
+Crop adds a viewport mask. Gradient coordinates track the original viewport through transforms.
+Multicolor icons and nonuniformly scaled strokes use embedded PSD sources with native shape
+layers. Their outer smart-object transform preserves unequal x/y scaling without changing the
+source stroke configuration. Crops use a viewport mask. Double-click the container in the editor
+to edit its vector parts; identical instances have independent sources. Source metadata alone
+must not be described as proof of native edit fidelity.
+
+`font_search` is read-only. Supply a nonblank `query` and optional `{ "source": "local" |
+"google" | "all", "limit": 1..50 }` (defaults: `all`, 20). It returns display-safe families,
+available styles, and opaque `font_id` values. Local searches inspect installed fonts only; Google
+searches read the Google Fonts catalog. The tool never returns local file paths or accepts an
+arbitrary font path/URL.
+
+Set a search result's exact `font_id` on `text_layer_create`'s `runs[].style` to apply it. For a
+Google result, creation fetches only the requested regular/bold and normal/italic TrueType subset
+for that run's text from Google Fonts and caches it under the OS temporary directory. Network or
+unsupported-font failures return a stable error; retry or select a local/portable font. Without
+`font_id`, the existing portable `font_family` (`sans`, `serif`, or `mono`) behavior is unchanged.
+
+`text_layer_create` accepts ordered runs with `font_size`, exactly one solid `color` or linear
+`gradient`, and `bold`, `italic`, `underline`, and `strikethrough` controls. A gradient uses 2-8
+ordered stops with positions from 0 to 1; angle 0 is left-to-right and increases clockwise. The
+renderer writes one transparent PNG asset, then immediately adds it as a normal-blend layer at `x`
+and `y`, with optional opacity. It supports a solid sentence plus a gradient word by making them
+separate runs:
 
 ```json
 {
@@ -50,7 +110,14 @@ It supports a solid sentence plus a gradient word by making them separate runs:
   "y": 128,
   "text": {
     "runs": [
-      {"text": "Summer ", "style": {"font_size": 72, "color": "#111827"}},
+      {
+        "text": "Summer ",
+        "style": {
+          "font_id": "google:9b68aef6bbcc7a584b9dc1cc9b18c283f72a0897cb35e8bf4959f5a919ecf1cc",
+          "font_size": 72,
+          "color": "#111827"
+        }
+      },
       {
         "text": "Sale",
         "style": {
@@ -70,18 +137,32 @@ It supports a solid sentence plus a gradient word by making them separate runs:
 }
 ```
 
-Text remains a transparent raster layer: it can be repositioned, resized, cropped, previewed,
-and delivered in PNG/JPEG/PSD, but it is not a native editable Photoshop Type layer.
+The example ID is the `Roboto` result for a `font_search` query; always use the exact ID returned
+by the search response for the family you selected.
 
-`export_psd` writes the current ordered normal-blend pixel-layer stack as an 8-bit RGB PSD. It
-preserves layer names, bottom-to-top order, positions (including negative offsets), opacity,
-visibility, alpha, and a solid canvas background as a bottom `Canvas Background` layer. The staged
-file is created and reopened with the portable `psd-tools` backend before atomic commit. PSD export
-accepts only `metadata_policy: strip`; its record reports the actual `backend`, `validation`, and
-optional `native_fallback_from`. PhotoshopAPI is optional, never imported by MCP, and can only run
-in a bounded child; a native failure falls back to portable export. It does not claim native Adobe
-Photoshop or third-party-reader compatibility. PSB, groups, editable masks, text layers, smart
-objects, blend modes other than normal, and native adjustments remain deferred.
+Text remains a transparent raster layer: it can be repositioned, resized, cropped, previewed,
+and delivered in PNG/JPEG/PSD. Its immutable asset retains full options and resolved font identities. Solid-fill paragraphs
+export as Type layers; gradient paragraphs use named containers of editable Type spans with
+gradient effects, retaining the original layout without automatic paragraph reflow.
+
+`export_psd` writes an 8-bit RGB PSD, preserving layer names, order, positions, opacity,
+visibility, exact alpha/pixels, and the optional canvas background. Solid-fill text becomes Type
+layers; cropped text retains its characters behind a viewport mask. Text containing gradient runs
+exports as an editable Type-span container with native gradient effects and its original layout. Vector shapes and named
+vector icons export as shape layers with editable paths, paint and stroke settings. Multicolor icons and unevenly scaled strokes retain their original vectors inside embedded PSD
+sources with exact outer transforms. See [PSD layer fidelity](PSD_LAYER_FIDELITY.md).
+
+PSD-specific arguments are `include_safe_zone_guides: bool = true` and
+`safe_zone_margin_pixels: int | null = null`. Defaults use the existing scaled safe-zone template;
+a positive integer requests uniform margins. Margins must leave a nonempty inner area. Supplying
+a margin while disabling guides is invalid. Canvases below three pixels in either dimension omit
+automatic guides; an explicit invalid margin still fails. Guides do not add layers or print into
+pixels. The export record lists their positions and orientations.
+
+The staged file is reopened before atomic commit. Only `metadata_policy: strip` is accepted.
+Export records include `backend`, `validation`, `native_fallback_from`, and `warnings`. Editable
+text and vectors use the portable backend even when native acceleration is requested, because the optional
+native worker only writes pixels. Native-worker crashes remain isolated from MCP.
 
 The `psd-tools-roundtrip` record is not a native Photoshop claim. A rare optional
 `photoshopapi-roundtrip` record is also not a native Photoshop claim. The release-only
@@ -121,3 +202,11 @@ return `UNSUPPORTED_FEATURE` or `INVALID_ARGUMENT` rather than silently dropping
 By default, generated candidates remain assets until the caller selects one. Set
 `add_as_layers: true` only when every returned image should be inserted immediately.
 Qwen decomposition defaults to adding its ordered RGBA outputs as project layers.
+
+Gradient text created with schema 1.7 retains an auxiliary glyph atlas, so PSD export does not
+need to load the original fonts. The receiving editor still needs matching fonts for faithful
+text editing. Older gradient assets without an atlas are rebuilt only with matching recorded
+font fingerprints/layout; unavailable source data returns `TEXT_SOURCE_UNAVAILABLE`. There is
+no successful raster fallback for known editable text. The exported spans retain styles and
+positions, but edits do not reflow other spans; long replacement text can require adjusting the
+embedded canvas/layout. Metadata retains the original paragraph configuration.

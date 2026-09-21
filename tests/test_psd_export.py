@@ -6,6 +6,7 @@ from typing import cast
 import pytest
 from PIL import Image
 from psd_tools import PSDImage
+from psd_tools.constants import Resource
 
 from image_editor_plugin.errors import EditorError
 from image_editor_plugin.models import ImageFormat, MetadataPolicy
@@ -30,6 +31,9 @@ class StubPsdExporter:
         height: int,
         canvas_background: str,
         layers: list[PsdLayerSource],
+        *,
+        include_safe_zone_guides: bool = True,
+        safe_zone_margin_pixels: int | None = None,
     ) -> PsdExportResult:
         self.layers = layers
         output.write_bytes(b"PSD test export")
@@ -44,6 +48,9 @@ class FailingPsdExporter:
         height: int,
         canvas_background: str,
         layers: list[PsdLayerSource],
+        *,
+        include_safe_zone_guides: bool = True,
+        safe_zone_margin_pixels: int | None = None,
     ) -> PsdExportResult:
         output.write_bytes(b"partial PSD")
         raise EditorError("EXPORT_FAILED", "portable test failure", False)
@@ -68,7 +75,11 @@ def test_forced_portable_export_round_trips_pixel_layer_structure_and_alpha(tmp_
     )
 
     document = PSDImage.open(output)
-    assert result == PsdExportResult(PSD_PORTABLE_BACKEND, "psd-tools-roundtrip")
+    assert result == PsdExportResult(
+        PSD_PORTABLE_BACKEND,
+        "psd-tools-roundtrip",
+        guides=((32, 0), (608, 0), (32, 1), (288, 1)),
+    )
     assert (document.size, document.depth, document.color_mode, document.channels) == (
         (20, 10),
         8,
@@ -114,7 +125,10 @@ def test_native_probe_or_worker_crash_falls_back_to_portable(
 
     assert calls == ["image_editor_plugin.native_psd_worker", "image_editor_plugin.psd_worker"]
     assert result == PsdExportResult(
-        PSD_PORTABLE_BACKEND, "psd-tools-roundtrip", PSD_NATIVE_BACKEND
+        PSD_PORTABLE_BACKEND,
+        "psd-tools-roundtrip",
+        PSD_NATIVE_BACKEND,
+        ((32, 0), (288, 0), (32, 1), (288, 1)),
     )
 
 
@@ -134,7 +148,10 @@ def test_native_probe_failure_uses_portable_without_starting_native_export(
     )
 
     assert result == PsdExportResult(
-        PSD_PORTABLE_BACKEND, "psd-tools-roundtrip", PSD_NATIVE_BACKEND
+        PSD_PORTABLE_BACKEND,
+        "psd-tools-roundtrip",
+        PSD_NATIVE_BACKEND,
+        ((32, 0), (288, 0), (32, 1), (288, 1)),
     )
 
 
@@ -218,3 +235,107 @@ def test_psd_export_failure_is_atomic_and_does_not_overwrite_existing_delivery(
 
     assert output.read_bytes() == b"known-good"
     assert projects.inspect(workspace_id, "atomic.image-work").revision == 0
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "margin", "positions"),
+    [
+        (1080, 1350, None, [(65, 0), (1015, 0), (64, 1), (1280, 1)]),
+        (540, 675, None, [(32, 0), (508, 0), (32, 1), (640, 1)]),
+        (91, 57, 7, [(7, 0), (84, 0), (7, 1), (50, 1)]),
+    ],
+)
+def test_safe_zone_guides_are_nonprinting_and_round_trip(
+    tmp_path: Path,
+    width: int,
+    height: int,
+    margin: int | None,
+    positions: list[tuple[int, int]],
+) -> None:
+    output = tmp_path / "guides.psd"
+    result = PsdExporter("portable").export(
+        output, width, height, "#123456", [], safe_zone_margin_pixels=margin
+    )
+    document = PSDImage.open(output)
+    resource = document.image_resources.get_data(Resource.GRID_AND_GUIDES_INFO)
+    assert resource.version == 1
+    assert resource.data == [(position * 32, direction) for position, direction in positions]
+    assert tuple(resource.data) == result.guides
+    assert [layer.name for layer in document] == ["Canvas Background"]
+    # Guides must not be burned into the layer or flattened thumbnail.
+    assert document[0].topil().convert("RGB").getextrema() == ((18, 18), (52, 52), (86, 86))
+    assert document.topil().convert("RGB").getextrema() == ((18, 18), (52, 52), (86, 86))
+
+
+def test_guides_can_be_disabled_and_tiny_canvas_exports_remain_supported(tmp_path: Path) -> None:
+    for size, enabled in [((100, 100), False), ((1, 2), True)]:
+        output = tmp_path / f"{size[0]}.psd"
+        result = PsdExporter("portable").export(
+            output, *size, "transparent", [], include_safe_zone_guides=enabled
+        )
+        assert result.guides == ()
+        assert Resource.GRID_AND_GUIDES_INFO not in PSDImage.open(output).image_resources
+
+
+@pytest.mark.parametrize("margin", [0, -1, 25, True, 1.5])
+def test_invalid_safe_zone_margin_does_not_replace_delivery(tmp_path: Path, margin: int) -> None:
+    output = tmp_path / "preserved.psd"
+    output.write_bytes(b"existing")
+    with pytest.raises(EditorError, match="Safe-zone"):
+        PsdExporter("portable").export(
+            output, 50, 50, "transparent", [], safe_zone_margin_pixels=margin
+        )
+    assert output.read_bytes() == b"existing"
+
+
+def test_pixel_validation_detects_rgb_corruption_with_unchanged_alpha(tmp_path: Path) -> None:
+    from image_editor_plugin.psd_worker import _ExpectedLayer, _validate
+
+    expected_image = Image.new("RGBA", (3, 4), (255, 0, 0, 160))
+    document = PSDImage.new("RGBA", (20, 10))
+    document.create_pixel_layer(
+        Image.new("RGBA", (3, 4), (0, 0, 255, 160)), name="crop", top=2, left=-1
+    )
+    output = tmp_path / "wrong-rgb.psd"
+    document.save(output)
+    with pytest.raises(ValueError, match="pixels did not round-trip"):
+        _validate(output, 20, 10, [_ExpectedLayer("crop", -1, 2, expected_image, 255, True)])
+
+
+def test_cropped_image_keeps_each_pixel_and_position(tmp_path: Path) -> None:
+    image = Image.new("RGBA", (13, 9))
+    image.putdata(
+        [(x * 17, y * 27, (x + y) * 10, 80 + x * 10) for y in range(9) for x in range(13)]
+    )
+    crop = image.crop((3, 2, 10, 7))
+    source = tmp_path / "crop.png"
+    crop.save(source)
+    output = tmp_path / "crop.psd"
+    PsdExporter("portable").export(
+        output, 100, 100, "transparent", [PsdLayerSource(source, "Cropped photo", -2, 8, 0.4, True)]
+    )
+    layer = PSDImage.open(output)[0]
+    assert (layer.name, layer.left, layer.top, layer.width, layer.height, layer.opacity) == (
+        "Cropped photo",
+        -2,
+        8,
+        7,
+        5,
+        102,
+    )
+    assert layer.topil().convert("RGBA").tobytes() == crop.tobytes()
+
+
+def test_layer_identity_preserves_unicode_names(tmp_path: Path) -> None:
+    source = tmp_path / "source.png"
+    Image.new("RGBA", (2, 2), (100, 120, 140, 160)).save(source)
+    names = ["Sarlavha — Oʻzbek", "Градиент", "图层🧰"]
+    output = tmp_path / "unicode.psd"
+    PsdExporter("portable").export(
+        output,
+        20,
+        20,
+        "transparent",
+        [PsdLayerSource(source, name, index * 3, 0, 1, True) for index, name in enumerate(names)],
+    )
+    assert [layer.name for layer in PSDImage.open(output)] == names

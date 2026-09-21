@@ -355,6 +355,28 @@
             }
           ],
           "default": null
+        },
+        "text_content": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TextAssetContent"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "vector_content": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VectorAssetContent"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -637,6 +659,189 @@
       "title": "OperationRecord",
       "type": "object"
     },
+    "ResolvedTextFont": {
+      "additionalProperties": false,
+      "properties": {
+        "postscript_name": {
+          "maxLength": 256,
+          "minLength": 1,
+          "title": "Postscript Name",
+          "type": "string"
+        },
+        "family": {
+          "maxLength": 256,
+          "minLength": 1,
+          "title": "Family",
+          "type": "string"
+        },
+        "style": {
+          "maxLength": 256,
+          "minLength": 1,
+          "title": "Style",
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "postscript_name",
+        "family",
+        "style",
+        "sha256"
+      ],
+      "title": "ResolvedTextFont",
+      "type": "object"
+    },
+    "RichTextLayerOptions": {
+      "additionalProperties": false,
+      "description": "Rich text retained as editable content alongside a transparent PNG preview.",
+      "properties": {
+        "runs": {
+          "items": {
+            "$ref": "#/$defs/RichTextRun"
+          },
+          "maxItems": 200,
+          "minItems": 1,
+          "title": "Runs",
+          "type": "array"
+        },
+        "max_width": {
+          "anyOf": [
+            {
+              "maximum": 32768,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional wrapping width in pixels before padding.",
+          "title": "Max Width"
+        },
+        "alignment": {
+          "$ref": "#/$defs/TextAlignment",
+          "default": "left"
+        },
+        "line_spacing": {
+          "default": 1.2,
+          "maximum": 3.0,
+          "minimum": 0.8,
+          "title": "Line Spacing",
+          "type": "number"
+        },
+        "padding": {
+          "default": 2,
+          "maximum": 256,
+          "minimum": 0,
+          "title": "Padding",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "runs"
+      ],
+      "title": "RichTextLayerOptions",
+      "type": "object"
+    },
+    "RichTextRun": {
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "title": "Text",
+          "type": "string"
+        },
+        "style": {
+          "$ref": "#/$defs/RichTextStyle"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "title": "RichTextRun",
+      "type": "object"
+    },
+    "RichTextStyle": {
+      "additionalProperties": false,
+      "properties": {
+        "font_family": {
+          "$ref": "#/$defs/TextFontFamily",
+          "default": "sans"
+        },
+        "font_id": {
+          "anyOf": [
+            {
+              "pattern": "^(?:local|google):[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional opaque font ID returned by font_search. It overrides font_family.",
+          "title": "Font Id"
+        },
+        "font_size": {
+          "default": 64,
+          "maximum": 512,
+          "minimum": 4,
+          "title": "Font Size",
+          "type": "integer"
+        },
+        "color": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Color"
+        },
+        "gradient": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TextGradient"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "bold": {
+          "default": false,
+          "title": "Bold",
+          "type": "boolean"
+        },
+        "italic": {
+          "default": false,
+          "title": "Italic",
+          "type": "boolean"
+        },
+        "underline": {
+          "default": false,
+          "title": "Underline",
+          "type": "boolean"
+        },
+        "strikethrough": {
+          "default": false,
+          "title": "Strikethrough",
+          "type": "boolean"
+        }
+      },
+      "title": "RichTextStyle",
+      "type": "object"
+    },
     "SelectionBounds": {
       "additionalProperties": false,
       "properties": {
@@ -815,17 +1020,616 @@
       ],
       "title": "SelectionRecord",
       "type": "object"
+    },
+    "TextAlignment": {
+      "enum": [
+        "left",
+        "center",
+        "right"
+      ],
+      "title": "TextAlignment",
+      "type": "string"
+    },
+    "TextAssetContent": {
+      "additionalProperties": false,
+      "description": "Editable text identity and its mapping into the current raster viewport.",
+      "properties": {
+        "kind": {
+          "const": "text",
+          "default": "text",
+          "title": "Kind",
+          "type": "string"
+        },
+        "options": {
+          "$ref": "#/$defs/RichTextLayerOptions"
+        },
+        "fonts": {
+          "items": {
+            "$ref": "#/$defs/ResolvedTextFont"
+          },
+          "maxItems": 200,
+          "minItems": 1,
+          "title": "Fonts",
+          "type": "array"
+        },
+        "width": {
+          "maximum": 32768,
+          "minimum": 1,
+          "title": "Width",
+          "type": "integer"
+        },
+        "height": {
+          "maximum": 32768,
+          "minimum": 1,
+          "title": "Height",
+          "type": "integer"
+        },
+        "scale_x": {
+          "default": 1,
+          "exclusiveMinimum": 0,
+          "title": "Scale X",
+          "type": "number"
+        },
+        "scale_y": {
+          "default": 1,
+          "exclusiveMinimum": 0,
+          "title": "Scale Y",
+          "type": "number"
+        },
+        "offset_x": {
+          "default": 0,
+          "title": "Offset X",
+          "type": "number"
+        },
+        "offset_y": {
+          "default": 0,
+          "title": "Offset Y",
+          "type": "number"
+        },
+        "atlas_asset_id": {
+          "anyOf": [
+            {
+              "pattern": "^ast_[0-9a-f-]{36}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Atlas Asset Id"
+        },
+        "fragments": {
+          "items": {
+            "$ref": "#/$defs/TextFragment"
+          },
+          "maxItems": 16000,
+          "title": "Fragments",
+          "type": "array"
+        }
+      },
+      "required": [
+        "options",
+        "fonts",
+        "width",
+        "height"
+      ],
+      "title": "TextAssetContent",
+      "type": "object"
+    },
+    "TextFontFamily": {
+      "description": "Portable font families supplied by the local rich-text renderer.",
+      "enum": [
+        "sans",
+        "serif",
+        "mono"
+      ],
+      "title": "TextFontFamily",
+      "type": "string"
+    },
+    "TextFragment": {
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "title": "Text",
+          "type": "string"
+        },
+        "run_index": {
+          "exclusiveMaximum": 200,
+          "minimum": 0,
+          "title": "Run Index",
+          "type": "integer"
+        },
+        "x": {
+          "maximum": 32768,
+          "minimum": 0,
+          "title": "X",
+          "type": "integer"
+        },
+        "y": {
+          "maximum": 32768,
+          "minimum": 0,
+          "title": "Y",
+          "type": "integer"
+        },
+        "width": {
+          "maximum": 32768,
+          "minimum": 1,
+          "title": "Width",
+          "type": "integer"
+        },
+        "height": {
+          "maximum": 32768,
+          "minimum": 1,
+          "title": "Height",
+          "type": "integer"
+        },
+        "cursor_x": {
+          "title": "Cursor X",
+          "type": "integer"
+        },
+        "baseline": {
+          "title": "Baseline",
+          "type": "integer"
+        },
+        "gradient_bounds": {
+          "maxItems": 4,
+          "minItems": 4,
+          "prefixItems": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "Gradient Bounds",
+          "type": "array"
+        },
+        "atlas_x": {
+          "default": 0,
+          "maximum": 32768,
+          "minimum": 0,
+          "title": "Atlas X",
+          "type": "integer"
+        },
+        "atlas_y": {
+          "default": 0,
+          "maximum": 32768,
+          "minimum": 0,
+          "title": "Atlas Y",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "text",
+        "run_index",
+        "x",
+        "y",
+        "width",
+        "height",
+        "cursor_x",
+        "baseline",
+        "gradient_bounds"
+      ],
+      "title": "TextFragment",
+      "type": "object"
+    },
+    "TextGradient": {
+      "additionalProperties": false,
+      "description": "A linear gradient rendered inside a single text run's glyphs.",
+      "properties": {
+        "stops": {
+          "items": {
+            "$ref": "#/$defs/TextGradientStop"
+          },
+          "maxItems": 8,
+          "minItems": 2,
+          "title": "Stops",
+          "type": "array"
+        },
+        "angle_degrees": {
+          "default": 0.0,
+          "description": "0 is left-to-right; angles increase clockwise.",
+          "exclusiveMaximum": 360.0,
+          "minimum": 0.0,
+          "title": "Angle Degrees",
+          "type": "number"
+        }
+      },
+      "required": [
+        "stops"
+      ],
+      "title": "TextGradient",
+      "type": "object"
+    },
+    "TextGradientStop": {
+      "additionalProperties": false,
+      "properties": {
+        "color": {
+          "description": "An opaque or alpha hex color: #RRGGBB or #RRGGBBAA.",
+          "title": "Color",
+          "type": "string"
+        },
+        "position": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Position",
+          "type": "number"
+        }
+      },
+      "required": [
+        "color",
+        "position"
+      ],
+      "title": "TextGradientStop",
+      "type": "object"
+    },
+    "VectorAssetContent": {
+      "additionalProperties": false,
+      "properties": {
+        "options": {
+          "$ref": "#/$defs/VectorLayerOptions"
+        },
+        "scale_x": {
+          "default": 1,
+          "exclusiveMinimum": 0,
+          "title": "Scale X",
+          "type": "number"
+        },
+        "scale_y": {
+          "default": 1,
+          "exclusiveMinimum": 0,
+          "title": "Scale Y",
+          "type": "number"
+        },
+        "offset_x": {
+          "default": 0,
+          "title": "Offset X",
+          "type": "number"
+        },
+        "offset_y": {
+          "default": 0,
+          "title": "Offset Y",
+          "type": "number"
+        }
+      },
+      "required": [
+        "options"
+      ],
+      "title": "VectorAssetContent",
+      "type": "object"
+    },
+    "VectorKnot": {
+      "additionalProperties": false,
+      "properties": {
+        "anchor": {
+          "$ref": "#/$defs/VectorPoint"
+        },
+        "preceding": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VectorPoint"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "leaving": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VectorPoint"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "anchor"
+      ],
+      "title": "VectorKnot",
+      "type": "object"
+    },
+    "VectorLayerOptions": {
+      "additionalProperties": false,
+      "description": "One compound shape or a collection of independently painted vector parts.",
+      "properties": {
+        "fill": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "#000000",
+          "title": "Fill"
+        },
+        "gradient": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TextGradient"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "stroke": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VectorStroke"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "width": {
+          "maximum": 32768,
+          "minimum": 1,
+          "title": "Width",
+          "type": "integer"
+        },
+        "height": {
+          "maximum": 32768,
+          "minimum": 1,
+          "title": "Height",
+          "type": "integer"
+        },
+        "paths": {
+          "items": {
+            "$ref": "#/$defs/VectorSubpath"
+          },
+          "maxItems": 128,
+          "title": "Paths",
+          "type": "array"
+        },
+        "parts": {
+          "items": {
+            "$ref": "#/$defs/VectorPart"
+          },
+          "maxItems": 64,
+          "title": "Parts",
+          "type": "array"
+        },
+        "kind": {
+          "default": "shape",
+          "enum": [
+            "shape",
+            "icon"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "icon_name": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Icon Name"
+        }
+      },
+      "required": [
+        "width",
+        "height"
+      ],
+      "title": "VectorLayerOptions",
+      "type": "object"
+    },
+    "VectorPart": {
+      "additionalProperties": false,
+      "properties": {
+        "fill": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "#000000",
+          "title": "Fill"
+        },
+        "gradient": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TextGradient"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "stroke": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VectorStroke"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "name": {
+          "default": "Part",
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "opacity": {
+          "default": 1,
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Opacity",
+          "type": "number"
+        },
+        "visible": {
+          "default": true,
+          "title": "Visible",
+          "type": "boolean"
+        },
+        "paths": {
+          "items": {
+            "$ref": "#/$defs/VectorSubpath"
+          },
+          "maxItems": 128,
+          "minItems": 1,
+          "title": "Paths",
+          "type": "array"
+        }
+      },
+      "required": [
+        "paths"
+      ],
+      "title": "VectorPart",
+      "type": "object"
+    },
+    "VectorPoint": {
+      "additionalProperties": false,
+      "properties": {
+        "x": {
+          "maximum": 32768,
+          "minimum": -32768,
+          "title": "X",
+          "type": "number"
+        },
+        "y": {
+          "maximum": 32768,
+          "minimum": -32768,
+          "title": "Y",
+          "type": "number"
+        }
+      },
+      "required": [
+        "x",
+        "y"
+      ],
+      "title": "VectorPoint",
+      "type": "object"
+    },
+    "VectorStroke": {
+      "additionalProperties": false,
+      "properties": {
+        "color": {
+          "default": "#000000",
+          "title": "Color",
+          "type": "string"
+        },
+        "width": {
+          "default": 1,
+          "exclusiveMinimum": 0,
+          "maximum": 1024,
+          "title": "Width",
+          "type": "number"
+        },
+        "cap": {
+          "default": "butt",
+          "enum": [
+            "butt",
+            "round",
+            "square"
+          ],
+          "title": "Cap",
+          "type": "string"
+        },
+        "join": {
+          "default": "miter",
+          "enum": [
+            "miter",
+            "round",
+            "bevel"
+          ],
+          "title": "Join",
+          "type": "string"
+        },
+        "miter_limit": {
+          "default": 4,
+          "maximum": 100,
+          "minimum": 1,
+          "title": "Miter Limit",
+          "type": "number"
+        },
+        "dash": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 32,
+          "title": "Dash",
+          "type": "array"
+        },
+        "dash_offset": {
+          "default": 0,
+          "maximum": 32768,
+          "minimum": -32768,
+          "title": "Dash Offset",
+          "type": "number"
+        }
+      },
+      "title": "VectorStroke",
+      "type": "object"
+    },
+    "VectorSubpath": {
+      "additionalProperties": false,
+      "properties": {
+        "knots": {
+          "items": {
+            "$ref": "#/$defs/VectorKnot"
+          },
+          "maxItems": 2048,
+          "minItems": 2,
+          "title": "Knots",
+          "type": "array"
+        },
+        "closed": {
+          "default": true,
+          "title": "Closed",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "knots"
+      ],
+      "title": "VectorSubpath",
+      "type": "object"
     }
   },
   "additionalProperties": false,
   "properties": {
     "schema_version": {
-      "default": "1.3.0",
+      "default": "1.7.0",
       "title": "Schema Version",
       "type": "string"
     },
     "plugin_version": {
-      "default": "0.8.0",
+      "default": "0.9.0",
       "title": "Plugin Version",
       "type": "string"
     },

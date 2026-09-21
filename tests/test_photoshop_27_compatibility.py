@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+import io
+import json
 import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageChops, ImageDraw
+from psd_tools import PSDImage
+from psd_tools.constants import Tag
 
+from image_editor_plugin.models import RichTextLayerOptions, VectorAssetContent, VectorLayerOptions
 from image_editor_plugin.psd_export import PsdExporter, PsdLayerSource
+from image_editor_plugin.text_renderer import RichTextRenderer
 
 RUN_NATIVE_PHOTOSHOP_TEST = "IMAGE_EDITOR_RUN_NATIVE_PHOTOSHOP_TEST"
 
@@ -98,3 +104,210 @@ finally {
     if ($null -ne $application) { $application.Quit() }
 }
 """
+
+
+@pytest.mark.native_photoshop
+def test_photoshop_edits_type_and_vector_identity_and_keeps_guides(tmp_path: Path) -> None:
+    """Native re-render gate; always opt-in and never uses an existing designer session."""
+    if sys.platform != "win32" or os.environ.get(RUN_NATIVE_PHOTOSHOP_TEST) != "1":
+        pytest.skip("Requires an opt-in idle Photoshop 27.8 Windows host")
+    if _photoshop_is_running():
+        pytest.skip("Photoshop is already running; do not disrupt the user's session")
+    text_path = tmp_path / "text.png"
+    rendered = RichTextRenderer().render(
+        RichTextLayerOptions.model_validate(
+            {
+                "runs": [{"text": "Before", "style": {"font_size": 24, "color": "#123456"}}],
+            }
+        ),
+        text_path,
+    )
+    vector = VectorLayerOptions.model_validate(
+        {
+            "width": 64,
+            "height": 64,
+            "fill": "#0000FF",
+            "stroke": {"width": 4, "color": "#FF0000"},
+            "kind": "icon",
+            "icon_name": "square",
+            "paths": [
+                {
+                    "knots": [
+                        {"anchor": {"x": x, "y": y}}
+                        for x, y in [(8, 8), (56, 8), (56, 56), (8, 56)]
+                    ]
+                }
+            ],
+        }
+    )
+    icon_path = tmp_path / "icon.png"
+    icon = Image.new("RGBA", (64, 64))
+    ImageDraw.Draw(icon).rectangle((8, 8, 56, 56), fill="#0000FF", outline="#FF0000", width=4)
+    icon.save(icon_path)
+    stretched_path = tmp_path / "stretched.png"
+    icon.resize((128, 64)).save(stretched_path)
+    gradient_path = tmp_path / "gradient.png"
+    gradient_text = RichTextRenderer().render(
+        RichTextLayerOptions.model_validate(
+            {
+                "runs": [
+                    {
+                        "text": "Before",
+                        "style": {
+                            "font_size": 24,
+                            "gradient": {
+                                "stops": [
+                                    {"position": 0, "color": "#FF000080"},
+                                    {"position": 1, "color": "#00FF00"},
+                                ]
+                            },
+                        },
+                    }
+                ],
+            }
+        ),
+        gradient_path,
+    )
+    output = tmp_path / "editable.psd"
+    edited = tmp_path / "edited.psd"
+    before_png = tmp_path / "before.png"
+    after_png = tmp_path / "edited.png"
+    PsdExporter("portable").export(
+        output,
+        320,
+        200,
+        "#FFFFFF",
+        [
+            PsdLayerSource(
+                text_path, "Type", 20, 20, 1, True, rendered.content.model_dump(mode="json")
+            ),
+            PsdLayerSource(
+                icon_path,
+                "Icon",
+                200,
+                60,
+                1,
+                True,
+                vector_content=VectorAssetContent(options=vector).model_dump(mode="json"),
+            ),
+            PsdLayerSource(
+                stretched_path,
+                "Stretched icon",
+                100,
+                110,
+                1,
+                True,
+                vector_content=VectorAssetContent(options=vector, scale_x=2).model_dump(
+                    mode="json"
+                ),
+                vector_source=str(icon_path),
+            ),
+            PsdLayerSource(
+                gradient_path,
+                "Gradient Type",
+                20,
+                80,
+                1,
+                True,
+                gradient_text.content.model_dump(mode="json"),
+            ),
+        ],
+    )
+    javascript = f"""
+var d=app.activeDocument;
+if(d.guides.length!==4) throw new Error('Missing safe-zone guides');
+var t=d.artLayers.getByName('Type');
+if(t.kind!==LayerKind.TEXT || t.textItem.contents!=='Before') throw new Error('Lost Type identity');
+d.saveAs(new File({json.dumps(before_png.as_posix())}),
+    new PNGSaveOptions(),true,Extension.LOWERCASE);
+t.textItem.contents='After';
+var v=d.artLayers.getByName('Icon');
+if(v.kind!==LayerKind.SOLIDFILL) throw new Error('Lost vector fill identity');
+v.resize(125,125,AnchorPosition.TOPLEFT);
+var s=d.artLayers.getByName('Stretched icon');
+if(s.kind!==LayerKind.SMARTOBJECT) throw new Error('Lost editable container');
+d.activeLayer=s;
+executeAction(stringIDToTypeID('placedLayerEditContents'),undefined,DialogModes.NO);
+var inner=app.activeDocument;
+if(inner.activeLayer.kind!==LayerKind.SOLIDFILL) throw new Error('Source is no longer a vector');
+inner.activeLayer.name='Edited source';
+inner.save();
+inner.close(SaveOptions.DONOTSAVECHANGES);
+var gt=d.artLayers.getByName('Gradient Type');
+d.activeLayer=gt;
+executeAction(stringIDToTypeID('placedLayerEditContents'),undefined,DialogModes.NO);
+var gradientDocument=app.activeDocument;
+if(gradientDocument.activeLayer.kind!==LayerKind.TEXT)
+    throw new Error('Gradient text was rasterized');
+gradientDocument.activeLayer.textItem.contents='After';
+gradientDocument.save();
+gradientDocument.close(SaveOptions.DONOTSAVECHANGES);
+d.saveAs(new File({json.dumps(edited.as_posix())}),
+    new PhotoshopSaveOptions(),true,Extension.LOWERCASE);
+d.saveAs(new File({json.dumps(after_png.as_posix())}),
+    new PNGSaveOptions(),true,Extension.LOWERCASE);
+"""
+    environment = {
+        **os.environ,
+        "IMAGE_EDITOR_NATIVE_PSD_PATH": str(output),
+        "IMAGE_EDITOR_NATIVE_PSD_SCRIPT": javascript,
+    }
+    script = _photoshop_script()
+    start = script.index("    $names = ")
+    end = script.index("\n}\nfinally", start)
+    script = (
+        script[:start]
+        + """    $application.DoJavaScript(
+        [Environment]::GetEnvironmentVariable('IMAGE_EDITOR_NATIVE_PSD_SCRIPT')
+    )
+"""
+        + script[end:]
+    )
+    script = script.replace(
+        "$document.Width -ne 64 -or $document.Height -ne 48",
+        "$document.Width -ne 320 -or $document.Height -ne 200",
+    )
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+        env=environment,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+    actual = PSDImage.open(edited)
+    type_layer = next(layer for layer in actual if layer.name == "Type")
+    assert type_layer.kind == "type" and type_layer.text.rstrip("\r") == "After"
+    shape = next(layer for layer in actual if layer.name == "Icon")
+    assert shape.kind == "shape" and shape.has_vector_mask()
+    assert shape.vector_mask.bbox[2] - shape.vector_mask.bbox[0] == pytest.approx(
+        60 / 320, abs=1e-5
+    )
+    stretched = next(layer for layer in actual if layer.name == "Stretched icon")
+    assert stretched.kind == "smartobject"
+    assert stretched.smart_object.transform_box == (100, 110, 228, 110, 228, 174, 100, 174)
+    source = PSDImage.open(io.BytesIO(stretched.smart_object.data))
+    assert source[0].kind == "shape" and source[0].name == "Edited source"
+    assert source[0].stroke.line_width == 4
+    gradient = next(layer for layer in actual if layer.name == "Gradient Type")
+    gradient_source = PSDImage.open(io.BytesIO(gradient.smart_object.data))
+    assert gradient_source[0].kind == "type" and gradient_source[0].text.rstrip("\r") == "After"
+    assert Tag.OBJECT_BASED_EFFECTS_LAYER_INFO in gradient_source[0].tagged_blocks
+    with Image.open(after_png) as image, Image.open(before_png) as before:
+        assert image.getbbox() is not None
+        assert image.crop((20, 20, 160, 80)).convert("RGB").getextrema() != ((255, 255),) * 3
+        assert (
+            ImageChops.difference(
+                image.crop((20, 20, 160, 80)).convert("RGB"),
+                before.crop((20, 20, 160, 80)).convert("RGB"),
+            ).getbbox()
+            is not None
+        )
+        assert (
+            ImageChops.difference(
+                image.crop((20, 80, 100, 115)).convert("RGB"),
+                before.crop((20, 80, 100, 115)).convert("RGB"),
+            ).getbbox()
+            is not None
+        )

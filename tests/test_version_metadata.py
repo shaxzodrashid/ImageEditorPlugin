@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import tomllib
 from pathlib import Path
 
@@ -20,7 +21,7 @@ def test_version_metadata_matches_project_version() -> None:
     assert __version__ == project_version
     assert project_version == PLUGIN_VERSION
     assert plugin_version == project_version
-    assert plugin["version"].endswith("+codex.20260801000000")
+    assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+\+codex\.[0-9]{14}", plugin["version"])
 
 
 def test_linux_cpu_compatibility_dependencies_are_pinned_and_native_is_optional() -> None:
@@ -29,7 +30,7 @@ def test_linux_cpu_compatibility_dependencies_are_pinned_and_native_is_optional(
     dependencies = pyproject["project"]["dependencies"]
 
     assert "numpy==2.3.5" in dependencies
-    assert any(dependency.startswith("psd-tools>=1.10,<2") for dependency in dependencies)
+    assert any(dependency.startswith("psd-tools>=1.19,<2") for dependency in dependencies)
     assert all("PhotoshopAPI" not in dependency for dependency in dependencies)
     assert pyproject["project"]["optional-dependencies"]["photoshopapi"] == ["PhotoshopAPI>=0.9,<1"]
     numpy_package = next(package for package in lock["package"] if package["name"] == "numpy")

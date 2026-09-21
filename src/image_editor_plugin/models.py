@@ -81,6 +81,12 @@ class TextFontFamily(StrEnum):
     MONO = "mono"
 
 
+class FontSource(StrEnum):
+    LOCAL = "local"
+    GOOGLE = "google"
+    ALL = "all"
+
+
 class TextAlignment(StrEnum):
     LEFT = "left"
     CENTER = "center"
@@ -123,6 +129,11 @@ class TextGradient(StrictModel):
 
 class RichTextStyle(StrictModel):
     font_family: TextFontFamily = TextFontFamily.SANS
+    font_id: str | None = Field(
+        default=None,
+        pattern=r"^(?:local|google):[0-9a-f]{64}$",
+        description="Optional opaque font ID returned by font_search. It overrides font_family.",
+    )
     font_size: int = Field(default=64, ge=4, le=512)
     color: str | None = None
     gradient: TextGradient | None = None
@@ -147,13 +158,18 @@ class RichTextStyle(StrictModel):
         return self
 
 
+class FontSearchOptions(StrictModel):
+    source: FontSource = FontSource.ALL
+    limit: int = Field(default=20, ge=1, le=50)
+
+
 class RichTextRun(StrictModel):
     text: str = Field(min_length=1, max_length=4_096)
     style: RichTextStyle = Field(default_factory=RichTextStyle)
 
 
 class RichTextLayerOptions(StrictModel):
-    """Validated rich text that is rasterized into one transparent PNG layer."""
+    """Rich text retained as editable content alongside a transparent PNG preview."""
 
     runs: list[RichTextRun] = Field(min_length=1, max_length=200)
     max_width: int | None = Field(
@@ -171,6 +187,193 @@ class RichTextLayerOptions(StrictModel):
         if sum(len(item.text) for item in self.runs) > 16_000:
             raise ValueError("rich text cannot exceed 16,000 characters")
         return self
+
+
+class ResolvedTextFont(StrictModel):
+    postscript_name: str = Field(min_length=1, max_length=256)
+    family: str = Field(min_length=1, max_length=256)
+    style: str = Field(min_length=1, max_length=256)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class TextFragment(StrictModel):
+    text: str = Field(min_length=1, max_length=4096)
+    run_index: int = Field(ge=0, lt=200)
+    x: int = Field(ge=0, le=MAX_DIMENSION)
+    y: int = Field(ge=0, le=MAX_DIMENSION)
+    width: int = Field(ge=1, le=MAX_DIMENSION)
+    height: int = Field(ge=1, le=MAX_DIMENSION)
+    cursor_x: int
+    baseline: int
+    gradient_bounds: tuple[int, int, int, int]
+    atlas_x: int = Field(default=0, ge=0, le=MAX_DIMENSION)
+    atlas_y: int = Field(default=0, ge=0, le=MAX_DIMENSION)
+
+
+class TextAssetContent(StrictModel):
+    """Editable text identity and its mapping into the current raster viewport."""
+
+    kind: Literal["text"] = "text"
+    options: RichTextLayerOptions
+    fonts: list[ResolvedTextFont] = Field(min_length=1, max_length=200)
+    width: int = Field(ge=1, le=MAX_DIMENSION)
+    height: int = Field(ge=1, le=MAX_DIMENSION)
+    scale_x: float = Field(default=1, gt=0, allow_inf_nan=False)
+    scale_y: float = Field(default=1, gt=0, allow_inf_nan=False)
+    offset_x: float = Field(default=0, allow_inf_nan=False)
+    offset_y: float = Field(default=0, allow_inf_nan=False)
+    atlas_asset_id: str | None = Field(default=None, pattern=r"^ast_[0-9a-f-]{36}$")
+    fragments: list[TextFragment] = Field(default_factory=list, max_length=16_000)
+
+    @model_validator(mode="after")
+    def font_for_every_run(self) -> TextAssetContent:
+        if len(self.fonts) != len(self.options.runs):
+            raise ValueError("text content requires one resolved font per run")
+        if bool(self.fragments) != (self.atlas_asset_id is not None):
+            raise ValueError("text fragments require their preview atlas")
+        for fragment in self.fragments:
+            if fragment.run_index >= len(self.options.runs):
+                raise ValueError("text fragment references an unknown style run")
+            if (
+                fragment.x + fragment.width > self.width
+                or fragment.y + fragment.height > self.height
+            ):
+                raise ValueError("text fragment exceeds its original viewport")
+            if min(fragment.gradient_bounds[2:]) < 1:
+                raise ValueError("text fragment gradient bounds must be nonempty")
+        return self
+
+
+class VectorPoint(StrictModel):
+    x: float = Field(ge=-MAX_DIMENSION, le=MAX_DIMENSION, allow_inf_nan=False)
+    y: float = Field(ge=-MAX_DIMENSION, le=MAX_DIMENSION, allow_inf_nan=False)
+
+
+class VectorKnot(StrictModel):
+    anchor: VectorPoint
+    preceding: VectorPoint | None = None
+    leaving: VectorPoint | None = None
+
+
+class VectorSubpath(StrictModel):
+    knots: list[VectorKnot] = Field(min_length=2, max_length=2048)
+    closed: bool = True
+
+
+class VectorStroke(StrictModel):
+    color: str = "#000000"
+    width: float = Field(default=1, gt=0, le=1024, allow_inf_nan=False)
+    cap: Literal["butt", "round", "square"] = "butt"
+    join: Literal["miter", "round", "bevel"] = "miter"
+    miter_limit: float = Field(default=4, ge=1, le=100, allow_inf_nan=False)
+    dash: list[float] = Field(default_factory=list, max_length=32)
+    dash_offset: float = Field(default=0, ge=-32768, le=32768, allow_inf_nan=False)
+
+    @field_validator("color")
+    @classmethod
+    def valid_color(cls, value: str) -> str:
+        if not _HEX_COLOR.fullmatch(value):
+            raise ValueError("stroke color must be #RRGGBB or #RRGGBBAA")
+        return value.upper()
+
+    @field_validator("dash")
+    @classmethod
+    def valid_dash(cls, values: list[float]) -> list[float]:
+        if any(not 0 < value <= 32768 for value in values):
+            raise ValueError("dash lengths must be finite positive pixel values")
+        if len(values) % 2:
+            raise ValueError("dash must contain alternating dash/gap pairs")
+        return values
+
+
+class VectorPaint(StrictModel):
+    fill: str | None = "#000000"
+    gradient: TextGradient | None = None
+    stroke: VectorStroke | None = None
+
+    @field_validator("fill")
+    @classmethod
+    def valid_fill(cls, value: str | None) -> str | None:
+        if value is not None and not _HEX_COLOR.fullmatch(value):
+            raise ValueError("fill must be #RRGGBB or #RRGGBBAA")
+        return value.upper() if value else None
+
+    @model_validator(mode="after")
+    def exclusive_fill(self) -> VectorPaint:
+        if self.gradient is not None and self.fill is not None:
+            raise ValueError(
+                "choose either a solid fill or a gradient; set fill=null for gradients"
+            )
+        return self
+
+
+class VectorPart(VectorPaint):
+    name: str = Field(default="Part", min_length=1, max_length=128)
+    opacity: float = Field(default=1, ge=0, le=1, allow_inf_nan=False)
+    visible: bool = True
+    paths: list[VectorSubpath] = Field(min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def visible_paint(self) -> VectorPart:
+        if self.fill is None and self.gradient is None and self.stroke is None:
+            raise ValueError("vector part requires a fill or stroke")
+        return self
+
+
+class VectorLayerOptions(VectorPaint):
+    """One compound shape or a collection of independently painted vector parts."""
+
+    width: int = Field(ge=1, le=MAX_DIMENSION)
+    height: int = Field(ge=1, le=MAX_DIMENSION)
+    paths: list[VectorSubpath] = Field(default_factory=list, max_length=128)
+    parts: list[VectorPart] = Field(default_factory=list, max_length=64)
+    kind: Literal["shape", "icon"] = "shape"
+    icon_name: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def valid_vector(self) -> VectorLayerOptions:
+        if bool(self.paths) == bool(self.parts):
+            raise ValueError("provide either paths or parts")
+        if self.width * self.height * max(1, len(self.parts)) > 100_000_000:
+            raise ValueError("vector part previews exceed 100 million decoded pixels")
+        paths = [path for part in self.parts for path in part.paths] if self.parts else self.paths
+        if sum(len(path.knots) for path in paths) > 4096:
+            raise ValueError("vector layer exceeds 4096 knots")
+        if self.parts:
+            if (
+                self.gradient is not None
+                or self.stroke is not None
+                or self.fill not in (None, "#000000")
+            ):
+                raise ValueError("configure paint on each part, not the multipart container")
+        elif self.fill is None and self.gradient is None and self.stroke is None:
+            raise ValueError("vector layer requires a fill or stroke")
+        if (self.kind == "icon") != (self.icon_name is not None):
+            raise ValueError("icon_name is required only for kind=icon")
+        return self
+
+    def painted_parts(self, default_name: str) -> list[tuple[str, VectorLayerOptions]]:
+        if not self.parts:
+            return [(default_name, self)]
+        return [
+            (
+                part.name,
+                VectorLayerOptions(
+                    width=self.width,
+                    height=self.height,
+                    **part.model_dump(exclude={"name", "opacity", "visible"}),
+                ),
+            )
+            for part in self.parts
+        ]
+
+
+class VectorAssetContent(StrictModel):
+    options: VectorLayerOptions
+    scale_x: float = Field(default=1, gt=0, allow_inf_nan=False)
+    scale_y: float = Field(default=1, gt=0, allow_inf_nan=False)
+    offset_x: float = Field(default=0, allow_inf_nan=False)
+    offset_y: float = Field(default=0, allow_inf_nan=False)
 
 
 class SelectionMethod(StrEnum):
@@ -445,11 +648,19 @@ class AssetRecord(StrictModel):
     created_at: datetime
     warnings: list[str] = Field(default_factory=list)
     ai_provenance: AIProvenance | None = None
+    text_content: TextAssetContent | None = None
+    vector_content: VectorAssetContent | None = None
 
     @model_validator(mode="after")
     def validate_pixels(self) -> AssetRecord:
         if self.width * self.height > 100_000_000:
             raise ValueError("asset exceeds 100 million decoded pixels")
+        if self.text_content is not None and self.role is not AssetRole.IMAGE:
+            raise ValueError("text content requires an image asset")
+        if self.vector_content is not None and (
+            self.role is not AssetRole.IMAGE or self.text_content is not None
+        ):
+            raise ValueError("vector content requires an image asset with no text content")
         return self
 
 
@@ -546,6 +757,19 @@ class ProjectManifest(StrictModel):
         if any(layer.asset_id not in asset_ids for layer in self.layers):
             raise ValueError("layer references an unknown asset")
         asset_roles = {asset.id: asset.role for asset in self.assets}
+        by_id = {asset.id: asset for asset in self.assets}
+        for asset in self.assets:
+            content = asset.text_content
+            if content is not None and content.atlas_asset_id is not None:
+                atlas = by_id.get(content.atlas_asset_id)
+                if atlas is None or atlas.id == asset.id or atlas.role is not AssetRole.IMAGE:
+                    raise ValueError("text preview atlas references an invalid image asset")
+                for fragment in content.fragments:
+                    if (
+                        fragment.atlas_x + fragment.width > atlas.width
+                        or fragment.atlas_y + fragment.height > atlas.height
+                    ):
+                        raise ValueError("text fragment exceeds its preview atlas")
         if any(asset_roles[layer.asset_id] is not AssetRole.IMAGE for layer in self.layers):
             raise ValueError("pixel layer references a non-image asset")
         if len({layer.id for layer in self.layers}) != len(self.layers):

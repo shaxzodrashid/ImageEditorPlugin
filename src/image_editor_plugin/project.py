@@ -56,11 +56,16 @@ from .models import (
     SelectionBounds,
     SelectionMethod,
     SelectionRecord,
+    TextAssetContent,
     TransformTarget,
+    VectorAssetContent,
+    VectorLayerOptions,
 )
 from .psd_export import PsdExporter, PsdExportResult, PsdLayerSource
+from .safe_zone import resolve_safe_zone_margins
 from .security import WorkspaceRegistry, relative_to_root
-from .text_renderer import RENDERER_NAME, RENDERER_VERSION, RichTextRenderer
+from .text_renderer import RENDERER_NAME, RENDERER_VERSION, RenderedText, RichTextRenderer
+from .vector_renderer import render_vector
 
 MANIFEST_NAME = "manifest.json"
 
@@ -528,11 +533,22 @@ class ProjectService:
             )
             stage = self._stage_path(project_dir, ".png")
             destination: Path | None = None
+            atlas_created: Path | None = None
             created_destination = False
             try:
                 rendered = self.text_renderer.render(text, stage)
+                content, atlas_created = self._store_text_atlas(
+                    project_dir, manifest, rendered, name
+                )
                 checksum = sha256_file(stage)
-                asset = next((item for item in manifest.assets if item.sha256 == checksum), None)
+                asset = next(
+                    (
+                        item
+                        for item in manifest.assets
+                        if item.sha256 == checksum and item.text_content == content
+                    ),
+                    None,
+                )
                 if asset is None:
                     if len(manifest.assets) >= MAX_ASSETS:
                         raise invalid("The project has reached its 1,024-asset limit.")
@@ -561,6 +577,7 @@ class ProjectService:
                             "Text asset is rendered in sRGB without an embedded ICC profile."
                         ],
                     )
+                    asset.text_content = content
                     manifest.assets.append(asset)
                 layer = LayerRecord(
                     id=self.id_provider("lyr"),
@@ -578,6 +595,161 @@ class ProjectService:
                     {"name": name, "x": x, "y": y, "opacity": opacity, "text": text_parameters},
                     engine_name=RENDERER_NAME,
                     engine_version=RENDERER_VERSION,
+                )
+                manifest.layers.append(layer)
+                manifest.operations.append(operation)
+                self._commit(project_dir, manifest)
+                return manifest, asset, layer, operation
+            except Exception:
+                if atlas_created is not None:
+                    atlas_created.unlink(missing_ok=True)
+                if created_destination and destination is not None:
+                    destination.unlink(missing_ok=True)
+                raise
+            finally:
+                stage.unlink(missing_ok=True)
+
+    def _store_text_atlas(
+        self, project_dir: Path, manifest: ProjectManifest, rendered: RenderedText, name: str
+    ) -> tuple[TextAssetContent, Path | None]:
+        if rendered.atlas is None:
+            return rendered.content, None
+        stage = self._stage_path(project_dir, ".png")
+        created: Path | None = None
+        try:
+            rendered.atlas.save(stage, format="PNG", optimize=False)
+            checksum = sha256_file(stage)
+            asset = next(
+                (
+                    item
+                    for item in manifest.assets
+                    if item.sha256 == checksum
+                    and item.role is AssetRole.IMAGE
+                    and item.text_content is None
+                    and item.vector_content is None
+                ),
+                None,
+            )
+            if asset is None:
+                if len(manifest.assets) >= MAX_ASSETS:
+                    raise invalid("The project has reached its 1,024-asset limit.")
+                relative = f"assets/derived/{checksum}.png"
+                destination = project_dir / relative
+                if not destination.exists():
+                    os.replace(stage, destination)
+                    created = destination
+                asset = self._asset_record(
+                    AssetKind.DERIVED,
+                    relative,
+                    destination,
+                    ImageInfo(
+                        "PNG", rendered.atlas.width, rendered.atlas.height, "srgba", "sRGB", "", 8
+                    ),
+                    f"{name}-text-atlas.png",
+                )
+                manifest.assets.append(asset)
+            content = TextAssetContent.model_validate(
+                {
+                    **rendered.content.model_dump(mode="json"),
+                    "atlas_asset_id": asset.id,
+                    "fragments": [
+                        fragment.model_dump(mode="json") for fragment in rendered.fragments
+                    ],
+                }
+            )
+            return content, created
+        except Exception:
+            if created is not None:
+                created.unlink(missing_ok=True)
+            raise
+        finally:
+            stage.unlink(missing_ok=True)
+
+    def create_vector_layer(
+        self,
+        workspace_id: str,
+        project_path: str,
+        name: str,
+        vector: VectorLayerOptions,
+        x: int,
+        y: int,
+        opacity: float,
+        expected_revision: int,
+    ) -> tuple[ProjectManifest, AssetRecord, LayerRecord, OperationRecord]:
+        """Create an editable vector shape or icon with an immutable transparent preview."""
+
+        project_dir = self._project_dir(workspace_id, project_path, must_exist=True)
+        with self._lock(project_dir):
+            manifest = self._load(project_dir)
+            self._expect_revision(manifest, expected_revision)
+            if len(manifest.layers) >= MAX_LAYERS:
+                raise invalid("The project has reached its 256-layer limit.")
+            vector_parameters = vector.model_dump(mode="json")
+            operation_hash = sha256_json(
+                {
+                    "operation": "vector_layer_create",
+                    "parameters": vector_parameters,
+                    "renderer": "ImageMagick",
+                    "renderer_version": self.engine.version,
+                }
+            )
+            stage = self._stage_path(project_dir, ".png")
+            destination: Path | None = None
+            created_destination = False
+            try:
+                render_vector(vector, stage, self.engine)
+                info = self.engine.inspect(stage)
+                if (info.width, info.height) != (vector.width, vector.height):
+                    raise invalid("Vector renderer produced an unexpected viewport size.")
+                content = VectorAssetContent(options=vector.model_copy(deep=True))
+                checksum = sha256_file(stage)
+                asset = next(
+                    (
+                        item
+                        for item in manifest.assets
+                        if item.sha256 == checksum
+                        and item.vector_content == content
+                        and item.text_content is None
+                    ),
+                    None,
+                )
+                if asset is None:
+                    if len(manifest.assets) >= MAX_ASSETS:
+                        raise invalid("The project has reached its 1,024-asset limit.")
+                    relative = f"assets/derived/{checksum}.png"
+                    destination = project_dir / relative
+                    if not destination.exists():
+                        os.replace(stage, destination)
+                        created_destination = True
+                    asset = self._asset_record(
+                        AssetKind.DERIVED,
+                        relative,
+                        destination,
+                        info,
+                        f"{name}.png",
+                        operation_hash,
+                        warnings=[
+                            "Vector preview is rendered in sRGB without an embedded ICC profile."
+                        ],
+                    )
+                    asset.vector_content = content
+                    manifest.assets.append(asset)
+                layer = LayerRecord(
+                    id=self.id_provider("lyr"),
+                    name=name,
+                    asset_id=asset.id,
+                    x=x,
+                    y=y,
+                    opacity=opacity,
+                )
+                operation = self._operation(
+                    "vector_layer_create",
+                    [layer.id],
+                    [],
+                    [asset.id],
+                    {"name": name, "x": x, "y": y, "opacity": opacity, "vector": vector_parameters},
+                    engine_name="ImageMagick",
+                    engine_version=self.engine.version,
                 )
                 manifest.layers.append(layer)
                 manifest.operations.append(operation)
@@ -1245,51 +1417,10 @@ class ProjectService:
             raise invalid("Safe-zone preview max_dimension must be between 64 and 4,096.")
         project_dir = self._project_dir(workspace_id, project_path, must_exist=True)
         manifest = self._load(project_dir)
-        resolved_margins: dict[str, int]
-        margin_source = "explicit_pixels"
-        if margin_pixels is None:
-            resolved_margins = {
-                "top": max(
-                    1,
-                    round(
-                        manifest.canvas.height
-                        * SAFE_ZONE_REFERENCE_TOP
-                        / SAFE_ZONE_REFERENCE_HEIGHT
-                    ),
-                ),
-                "right": max(
-                    1,
-                    round(
-                        manifest.canvas.width
-                        * SAFE_ZONE_REFERENCE_RIGHT
-                        / SAFE_ZONE_REFERENCE_WIDTH
-                    ),
-                ),
-                "bottom": max(
-                    1,
-                    round(
-                        manifest.canvas.height
-                        * SAFE_ZONE_REFERENCE_BOTTOM
-                        / SAFE_ZONE_REFERENCE_HEIGHT
-                    ),
-                ),
-                "left": max(
-                    1,
-                    round(
-                        manifest.canvas.width * SAFE_ZONE_REFERENCE_LEFT / SAFE_ZONE_REFERENCE_WIDTH
-                    ),
-                ),
-            }
-            margin_source = "scaled_reference_template"
-        else:
-            resolved_margins = dict.fromkeys(("top", "right", "bottom", "left"), margin_pixels)
-        if any(value < 1 for value in resolved_margins.values()):
-            raise invalid("Safe-zone margin_pixels must be at least 1.")
-        if (
-            resolved_margins["left"] + resolved_margins["right"] >= manifest.canvas.width
-            or resolved_margins["top"] + resolved_margins["bottom"] >= manifest.canvas.height
-        ):
-            raise invalid("Safe-zone margins must leave a non-empty inner area.")
+        resolved_margins = resolve_safe_zone_margins(
+            manifest.canvas.width, manifest.canvas.height, margin_pixels
+        )
+        margin_source = "scaled_reference_template" if margin_pixels is None else "explicit_pixels"
 
         requested_ids = critical_layer_ids or []
         if len(requested_ids) > MAX_LAYERS:
@@ -1409,6 +1540,8 @@ class ProjectService:
         quality: int | None = None,
         background: str | None = None,
         metadata_policy: MetadataPolicy = MetadataPolicy.STRIP,
+        include_safe_zone_guides: bool = True,
+        safe_zone_margin_pixels: int | None = None,
     ) -> tuple[ProjectManifest, ExportRecord]:
         project_dir = self._project_dir(workspace_id, project_path, must_exist=True)
         output = self.registry.resolve(workspace_id, output_path, must_exist=False)
@@ -1441,6 +1574,8 @@ class ProjectService:
                         manifest.canvas.height,
                         manifest.canvas.background,
                         self._psd_layers(project_dir, manifest),
+                        include_safe_zone_guides=include_safe_zone_guides,
+                        safe_zone_margin_pixels=safe_zone_margin_pixels,
                     )
                 else:
                     self.engine.render(
@@ -1473,6 +1608,14 @@ class ProjectService:
                         "backend": psd_result.backend,
                         "validation": psd_result.validation,
                         "native_fallback_from": psd_result.fallback_from,
+                        "warnings": list(psd_result.warnings),
+                        "safe_zone_guides": [
+                            {
+                                "position_pixels": position / 32,
+                                "orientation": "horizontal" if direction else "vertical",
+                            }
+                            for position, direction in psd_result.guides
+                        ],
                     }
                 )
             record = ExportRecord(
@@ -1528,7 +1671,7 @@ class ProjectService:
             finally:
                 stage.unlink(missing_ok=True)
         info = self.engine.inspect(output)
-        return self._asset_record(
+        derived = self._asset_record(
             AssetKind.DERIVED,
             relative,
             output,
@@ -1536,6 +1679,33 @@ class ProjectService:
             None,
             operation_hash,
         )
+        if source_asset.text_content is not None and operation_type in {"crop", "resize"}:
+            content = source_asset.text_content.model_copy(deep=True)
+            if operation_type == "crop":
+                content.offset_x -= parameters["x"]
+                content.offset_y -= parameters["y"]
+            else:
+                factor_x = derived.width / source_asset.width
+                factor_y = derived.height / source_asset.height
+                content.scale_x *= factor_x
+                content.scale_y *= factor_y
+                content.offset_x *= factor_x
+                content.offset_y *= factor_y
+            derived.text_content = content
+        if source_asset.vector_content is not None and operation_type in {"crop", "resize"}:
+            vector_content = source_asset.vector_content.model_copy(deep=True)
+            if operation_type == "crop":
+                vector_content.offset_x -= parameters["x"]
+                vector_content.offset_y -= parameters["y"]
+            else:
+                factor_x = derived.width / source_asset.width
+                factor_y = derived.height / source_asset.height
+                vector_content.scale_x *= factor_x
+                vector_content.scale_y *= factor_y
+                vector_content.offset_x *= factor_x
+                vector_content.offset_y *= factor_y
+            derived.vector_content = vector_content
+        return derived
 
     def _asset_record(
         self,
@@ -1711,19 +1881,97 @@ class ProjectService:
         ]
 
     def _psd_layers(self, project_dir: Path, manifest: ProjectManifest) -> list[PsdLayerSource]:
-        return [
-            PsdLayerSource(
-                source=self._asset_path(
-                    project_dir, self._find_asset(manifest, layer.asset_id).path
-                ),
-                name=layer.name,
-                x=layer.x,
-                y=layer.y,
-                opacity=layer.opacity,
-                visible=layer.visible,
+        result = []
+        for layer in manifest.layers:
+            asset = self._find_asset(manifest, layer.asset_id)
+            content = self._recover_text_content(project_dir, manifest, asset, set())
+            result.append(
+                PsdLayerSource(
+                    source=self._asset_path(project_dir, asset.path),
+                    name=layer.name,
+                    x=layer.x,
+                    y=layer.y,
+                    opacity=layer.opacity,
+                    visible=layer.visible,
+                    text_content=content.model_dump(mode="json") if content else None,
+                    text_atlas_source=str(
+                        self._asset_path(
+                            project_dir, self._find_asset(manifest, content.atlas_asset_id).path
+                        )
+                    )
+                    if content is not None and content.atlas_asset_id is not None
+                    else None,
+                    vector_content=asset.vector_content.model_dump(mode="json")
+                    if asset.vector_content
+                    else None,
+                    vector_source=next(
+                        (
+                            str(self._asset_path(project_dir, candidate.path))
+                            for candidate in manifest.assets
+                            if asset.vector_content is not None
+                            and candidate.vector_content is not None
+                            and candidate.vector_content.options == asset.vector_content.options
+                            and candidate.vector_content.scale_x == 1
+                            and candidate.vector_content.scale_y == 1
+                            and candidate.vector_content.offset_x == 0
+                            and candidate.vector_content.offset_y == 0
+                        ),
+                        None,
+                    ),
+                )
             )
-            for layer in manifest.layers
-        ]
+        return result
+
+    def _recover_text_content(
+        self, project_dir: Path, manifest: ProjectManifest, asset: AssetRecord, seen: set[str]
+    ) -> TextAssetContent | None:
+        """Recover pre-1.4 text only when its original render can be reproduced exactly."""
+        if asset.text_content is not None:
+            return asset.text_content
+        if asset.id in seen or len(seen) >= 256:
+            raise invalid("Asset operation history is cyclic or too deep to recover text identity.")
+        seen = seen | {asset.id}
+        operation = next(
+            (item for item in reversed(manifest.operations) if asset.id in item.output_asset_ids),
+            None,
+        )
+        if operation is None:
+            return None
+        if operation.type == "text_layer_create":
+            options = RichTextLayerOptions.model_validate(operation.parameters["text"])
+            stage = self._stage_path(project_dir, ".png")
+            try:
+                rendered = self.text_renderer.render(options, stage)
+                if sha256_file(stage) != asset.sha256:
+                    raise EditorError(
+                        "UNSUPPORTED_FEATURE",
+                        "Legacy text cannot be reconstructed with the currently installed fonts.",
+                        False,
+                        ("Restore the original font files before exporting editable text.",),
+                    )
+                return rendered.content
+            finally:
+                stage.unlink(missing_ok=True)
+        if operation.type not in {"transform_crop", "transform_resize"}:
+            return None
+        index = operation.output_asset_ids.index(asset.id)
+        if index >= len(operation.input_asset_ids):
+            raise invalid("Text transform history is missing its source asset.")
+        source = self._find_asset(manifest, operation.input_asset_ids[index])
+        original = self._recover_text_content(project_dir, manifest, source, seen)
+        if original is None:
+            return None
+        content = original.model_copy(deep=True)
+        if operation.type == "transform_crop":
+            content.offset_x -= operation.parameters["x"]
+            content.offset_y -= operation.parameters["y"]
+        else:
+            factor_x, factor_y = asset.width / source.width, asset.height / source.height
+            content.scale_x *= factor_x
+            content.scale_y *= factor_y
+            content.offset_x *= factor_x
+            content.offset_y *= factor_y
+        return content
 
     @contextmanager
     def _lock(self, project_dir: Path) -> Iterator[None]:
