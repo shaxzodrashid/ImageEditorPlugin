@@ -12,7 +12,7 @@ from urllib.parse import urlencode, urlparse
 import httpx
 from PIL import ImageFont
 
-from .errors import EditorError, dependency, invalid, resource_limit
+from .errors import EditorError, dependency, invalid, resource_limit, unsupported
 from .models import FontSearchOptions, FontSource, RichTextStyle
 
 _GOOGLE_METADATA_URL = "https://fonts.google.com/metadata/fonts"
@@ -40,6 +40,10 @@ class FontService:
         self._client = client or httpx.Client(timeout=httpx.Timeout(30), follow_redirects=False)
         self._local_faces: list[_LocalFace] | None = None
         self._google_families: list[dict[str, Any]] | None = None
+        self._allow_google = True
+
+    def use_local_fonts_only(self) -> None:
+        self._allow_google = False
 
     def search(self, query: str, options: FontSearchOptions) -> list[dict[str, Any]]:
         normalized = query.strip()
@@ -49,7 +53,10 @@ class FontService:
         if options.source in {FontSource.LOCAL, FontSource.ALL}:
             results.extend(self._search_local(normalized))
         if options.source in {FontSource.GOOGLE, FontSource.ALL}:
-            results.extend(self._search_google(normalized))
+            if self._allow_google:
+                results.extend(self._search_google(normalized))
+            elif options.source == FontSource.GOOGLE:
+                raise unsupported("Google Fonts are disabled in the managed workspace.")
         results.sort(
             key=lambda item: (_rank(normalized, item["family"]), item["family"].casefold())
         )
@@ -63,6 +70,8 @@ class FontService:
         source, key = _split_font_id(style.font_id)
         if source == FontSource.LOCAL.value:
             return self._local_font(key, style)
+        if not self._allow_google:
+            raise unsupported("Google Fonts are disabled in the managed workspace.")
         return self._google_font(key, style, text)
 
     def _search_local(self, query: str) -> list[dict[str, Any]]:

@@ -14,6 +14,30 @@ def test_registration_rejects_filesystem_root() -> None:
         registry.register(str(Path.cwd().anchor))
 
 
+def test_managed_registration_is_bound_to_the_exact_workspace(tmp_path: Path) -> None:
+    workspace = (tmp_path / "pilot").resolve()
+    workspace.mkdir()
+    child = workspace / "child"
+    child.mkdir()
+    registry = WorkspaceRegistry()
+    registry.bind_managed_root(str(workspace))
+
+    for other in (workspace.parent, child, workspace / "missing"):
+        with pytest.raises(EditorError) as caught:
+            registry.register(str(other))
+        assert caught.value.code == "WORKSPACE_OUTSIDE_SCOPE"
+
+    workspace_id, actual = registry.register(str(workspace))
+    assert actual == registry.root(workspace_id) == workspace
+
+
+def test_managed_binding_rejects_noncanonical_directory(tmp_path: Path) -> None:
+    child = tmp_path / "child"
+    child.mkdir()
+    with pytest.raises(EditorError, match="canonical"):
+        WorkspaceRegistry().bind_managed_root(str(child / ".."))
+
+
 @pytest.mark.parametrize(
     "unsafe",
     [

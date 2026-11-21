@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import os
 import platform
 import shutil
@@ -31,6 +32,7 @@ from .constants import (
 )
 from .engine import ImageMagickEngine
 from .envelopes import run_enveloped
+from .errors import EditorError
 from .font_service import FontService
 from .image_search import OpenAIImageSearchService
 from .models import (
@@ -41,6 +43,7 @@ from .models import (
     ContentPolicy,
     ExecutionPolicy,
     FontSearchOptions,
+    FontSource,
     ImageFormat,
     ImageSearchOptions,
     LayerDecompositionOptions,
@@ -72,6 +75,22 @@ AI_WRITE = ToolAnnotations(
     destructiveHint=True,
     idempotentHint=False,
     openWorldHint=True,
+)
+PROVIDER_TOOLS = (
+    "ai_model_catalog",
+    "ai_generate_image",
+    "ai_edit_image",
+    "ai_continue_edit",
+    "ai_decompose_layers",
+    "image_search",
+)
+PROVIDER_OPERATIONS = (
+    "AI image generation",
+    "conversational AI image editing",
+    "masked AI editing where supported",
+    "Qwen semantic layer decomposition",
+    "OpenAI web-grounded image search",
+    "installed and Google Fonts search",
 )
 
 mcp = FastMCP(
@@ -114,6 +133,7 @@ def system_preflight() -> dict[str, Any]:
                     "release": platform.release(),
                     "architecture": platform.machine(),
                 },
+                "workspace_mode": "managed" if registry.managed else "local",
                 "temporary_directory": {
                     "path": temporary,
                     "writable": os.access(temporary, os.W_OK),
@@ -122,7 +142,7 @@ def system_preflight() -> dict[str, Any]:
                 "imagemagick": engine.preflight(),
                 "background_removal": projects.background_runtime.preflight(),
                 "ai_providers": {
-                    "configured": providers.credential_status(),
+                    "configured": {} if registry.managed else providers.credential_status(),
                     "note": (
                         "Only credential presence is reported. Secret values are never read into "
                         "tool output, project data, or diagnostics."
@@ -155,12 +175,7 @@ def system_capabilities() -> dict[str, Any]:
                     "export",
                     "layered PSD export",
                     "poster safe-zone validation",
-                    "AI image generation",
-                    "conversational AI image editing",
-                    "masked AI editing where supported",
-                    "Qwen semantic layer decomposition",
-                    "OpenAI web-grounded image search",
-                    "installed and Google Fonts search",
+                    *(("installed fonts search",) if registry.managed else PROVIDER_OPERATIONS),
                     "rich text to transparent PNG layer",
                     "PSD Type layers for solid-fill rich text",
                     "editable gradient-text spans with saved glyph atlases",
@@ -237,18 +252,25 @@ def font_search(query: str, options: FontSearchOptions | None = None) -> dict[st
 
     def action() -> dict[str, Any]:
         selected_options = options or FontSearchOptions()
+        if registry.managed and selected_options.source == FontSource.ALL:
+            selected_options = selected_options.model_copy(update={"source": FontSource.LOCAL})
         results = font_service.search(query, selected_options)
+        application = (
+            "Set text.runs[].style.font_id to an exact result font_id. Local font IDs use "
+            "installed families."
+        )
+        if not registry.managed:
+            application += (
+                " Google IDs download/cache the requested TrueType glyph subset when "
+                "text_layer_create runs."
+            )
         return {
             "outputs": {
                 "query": query.strip(),
                 "source": selected_options.source.value,
                 "result_count": len(results),
                 "results": results,
-                "application": (
-                    "Set text.runs[].style.font_id to an exact result font_id. Local font IDs use "
-                    "installed families; Google IDs download/cache the requested TrueType glyph "
-                    "subset when text_layer_create runs."
-                ),
+                "application": application,
             }
         }
 
@@ -1018,6 +1040,21 @@ def _ai_envelope(result: AICommit) -> dict[str, Any]:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Run the Image Editor MCP server over stdio.")
+    parser.add_argument(
+        "--managed-workspace",
+        metavar="ABSOLUTE_PATH",
+        help="Bind to one operator-authorized workspace and expose local tools only.",
+    )
+    options = parser.parse_args()
+    if options.managed_workspace is not None:
+        try:
+            registry.bind_managed_root(options.managed_workspace)
+        except (EditorError, OSError, ValueError):
+            parser.error("--managed-workspace must be an existing canonical non-root directory")
+        font_service.use_local_fonts_only()
+        for name in PROVIDER_TOOLS:
+            mcp.remove_tool(name)
     mcp.run(transport="stdio")
 
 

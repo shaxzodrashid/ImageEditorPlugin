@@ -166,6 +166,25 @@ so the cache and MCP tool catalog refresh.
 Start with `system_preflight`, then register the narrowest filesystem root with
 `workspace_register`. Every subsequent path is relative to that root.
 
+## Managed ProboxAI pilot
+
+Use `image-editor-mcp --managed-workspace /workspace` from the installed runtime. The operator
+launcher must map the authorized writable project to `/workspace` and keep the runtime read-only.
+Run the MCP server with an isolated filesystem and network namespace. Select the project using
+trusted session state and withhold the editor when a ProboxAI session lacks write permission.
+The managed server registers only that exact directory and exposes deterministic tools and installed
+fonts. Run the synthetic workflow with `python scripts/smoke_mcp.py --managed`.
+
+On app2, use the operator-owned Git checkout. Fast-forward `main` with
+`sudo git -C /srv/proboxai/image-editor-src pull --ff-only origin main`, then run
+`sudo bash /srv/proboxai/image-editor-src/deploy/app2/stage-pilot.sh "$commit"` with the
+full reviewed commit SHA. The staging script builds from a Git snapshot of that commit and runs
+the synthetic workflow under Docker and Bubblewrap. When both checks pass, run
+`sudo bash "$pilot_stage/source/deploy/app2/verify-pilot.sh" "$pilot_stage" "$codex" "$codex_sha256"`
+with the reported `PILOT_STAGE` directory and the running service's Codex path and SHA-256.
+The CLI canary uses a separate Codex home and a synthetic project. Both scripts leave the live
+ProboxAI service and its Codex configuration untouched.
+
 ## Safe workflow
 
 1. Register a workspace.

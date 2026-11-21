@@ -1,6 +1,6 @@
 {
   "name": "image-editor",
-  "version": "0.9.0+codex.20260921083246",
+  "version": "0.9.1+codex.20261121175452",
   "description": "Image search, generation, editing, layered PSD export, background removal, creative poster direction, and safe-zone review.",
   "author": {
     "name": "Shakhzod"

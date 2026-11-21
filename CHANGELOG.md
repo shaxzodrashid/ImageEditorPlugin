@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.1 (pilot candidate)
+
+- Add an opt-in managed MCP mode scoped to an operator-selected project directory, with local tools
+  and installed fonts only.
+- Verify workspace restrictions and editable PNG/PSD delivery through the managed MCP entry point.
+- Package the Linux pilot runtime with Python 3.12 and ImageMagick 7.
+
 ## 0.9.0 - 2026-09-21
 
 - Record user-confirmed graphic designer acceptance of the PSD review pack. The automated

@@ -16,9 +16,37 @@ class WorkspaceRegistry:
     def __init__(self, id_provider: IdProvider = new_id) -> None:
         self._roots: dict[str, Path] = {}
         self._id_provider = id_provider
+        self._managed_root: Path | None = None
+
+    def bind_managed_root(self, root: str) -> None:
+        """Bind the server to the operator's canonical directory before accepting tools."""
+        if self._managed_root is not None or self._roots:
+            raise RuntimeError("Managed workspace must be bound before registration.")
+        candidate = Path(root)
+        resolved = self._resolve_root(candidate)
+        if candidate != resolved:
+            raise invalid("The managed workspace must be a canonical absolute directory.")
+        self._managed_root = resolved
+
+    @property
+    def managed(self) -> bool:
+        return self._managed_root is not None
 
     def register(self, root: str) -> tuple[str, Path]:
         candidate = Path(root).expanduser()
+        if self._managed_root is not None and candidate != self._managed_root:
+            raise EditorError(
+                "WORKSPACE_OUTSIDE_SCOPE", "Register the managed workspace directory."
+            )
+        resolved = self._resolve_root(candidate)
+        if self._managed_root is not None and resolved != self._managed_root:
+            raise EditorError("WORKSPACE_OUTSIDE_SCOPE", "The managed workspace directory changed.")
+        workspace_id = self._id_provider("wsp")
+        self._roots[workspace_id] = resolved
+        return workspace_id, resolved
+
+    @staticmethod
+    def _resolve_root(candidate: Path) -> Path:
         if not candidate.is_absolute():
             raise invalid("Workspace root must be an absolute path.")
         resolved = candidate.resolve(strict=True)
@@ -26,9 +54,7 @@ class WorkspaceRegistry:
             raise invalid("Workspace root must be an existing directory.")
         if resolved.parent == resolved:
             raise invalid("Filesystem roots cannot be registered.")
-        workspace_id = self._id_provider("wsp")
-        self._roots[workspace_id] = resolved
-        return workspace_id, resolved
+        return resolved
 
     def root(self, workspace_id: str) -> Path:
         try:

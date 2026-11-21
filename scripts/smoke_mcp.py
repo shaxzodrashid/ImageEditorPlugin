@@ -1,11 +1,19 @@
 from __future__ import annotations
 
+import argparse
 import asyncio
+import json
 import sys
+from datetime import timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.types import TextContent
+from PIL import Image
+from psd_tools import PSDImage
 
 EXPECTED = {
     "system_preflight",
@@ -38,23 +46,65 @@ EXPECTED = {
     "export_jpeg",
     "export_psd",
 }
+MANAGED_EXCLUDED = {
+    "ai_model_catalog",
+    "ai_generate_image",
+    "ai_edit_image",
+    "ai_continue_edit",
+    "ai_decompose_layers",
+    "image_search",
+}
 
 
-async def smoke() -> None:
-    root = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[1]
-    parameters = StdioServerParameters(
-        command="uv",
-        args=["run", "--project", ".", "image-editor-mcp"],
-        cwd=str(root),
-    )
+async def call_editor(
+    session: ClientSession,
+    tool: str,
+    arguments: dict[str, Any],
+    *,
+    expected_error: str | None = None,
+) -> dict[str, Any]:
+    result = await session.call_tool(tool, arguments)
+    if result.isError:
+        raise RuntimeError(f"{tool} returned an MCP protocol error")
+    envelope = result.structuredContent
+    if envelope is None:
+        text = next(
+            (block.text for block in result.content if isinstance(block, TextContent)), None
+        )
+        if text is None:
+            raise RuntimeError(f"{tool} returned no tool envelope")
+        envelope = json.loads(text)
+    if expected_error is not None:
+        if envelope["ok"] or envelope["error"]["code"] != expected_error:
+            raise RuntimeError(f"{tool} did not return {expected_error}")
+    elif not envelope["ok"]:
+        raise RuntimeError(f"{tool} failed: {envelope['error']['code']}")
+    return envelope
+
+
+async def smoke(root: Path, workspace: Path | None = None) -> None:
+    if workspace is None:
+        parameters = StdioServerParameters(
+            command="uv",
+            args=["run", "--project", ".", "image-editor-mcp"],
+            cwd=str(root),
+        )
+    else:
+        # Use the already-installed interpreter and prove the launcher is independent of cwd.
+        parameters = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "image_editor_plugin.server", "--managed-workspace", str(workspace)],
+            cwd=str(workspace.parent),
+        )
     async with (
         stdio_client(parameters) as (read, write),
-        ClientSession(read, write) as session,
+        ClientSession(read, write, read_timeout_seconds=timedelta(seconds=45)) as session,
     ):
         await session.initialize()
         catalog = await session.list_tools()
         names = {tool.name for tool in catalog.tools}
-        if names != EXPECTED:
+        expected = EXPECTED if workspace is None else EXPECTED - MANAGED_EXCLUDED
+        if names != expected:
             raise RuntimeError(f"Unexpected MCP catalog: {sorted(names)}")
         psd_schema = next(tool.inputSchema for tool in catalog.tools if tool.name == "export_psd")
         psd_properties = psd_schema["properties"]
@@ -67,14 +117,101 @@ async def smoke() -> None:
         )
         if "parts" not in vector_schema["$defs"]["VectorLayerOptions"]["properties"]:
             raise RuntimeError("Vector authoring did not expose independently painted parts")
-        result = await session.call_tool("system_preflight", {})
-        if result.isError:
-            raise RuntimeError("system_preflight returned an MCP protocol error")
+        preflight = (await call_editor(session, "system_preflight", {}))["outputs"]
+        if workspace is not None:
+            managed = preflight["workspace_mode"] == "managed"
+            imagemagick_available = preflight["imagemagick"]["available"]
+            if not managed or not imagemagick_available:
+                raise RuntimeError("Managed runtime or required ImageMagick delegates unavailable")
+            await managed_workflow(session, workspace)
         print(f"MCP stdio smoke passed with {len(names)} tools.")
 
 
+async def managed_workflow(session: ClientSession, workspace: Path) -> None:
+    await call_editor(
+        session,
+        "workspace_register",
+        {"root": str(workspace.parent)},
+        expected_error="WORKSPACE_OUTSIDE_SCOPE",
+    )
+    registration = await call_editor(session, "workspace_register", {"root": str(workspace)})
+    project = {
+        "workspace_id": registration["outputs"]["workspace_id"],
+        "project_path": "pilot.image-work",
+    }
+    state = await call_editor(
+        session,
+        "project_create",
+        {**project, "name": "Pilot", "width": 240, "height": 160},
+    )
+    state = await call_editor(
+        session,
+        "text_layer_create",
+        {
+            **project,
+            "name": "Pilot heading",
+            "text": {"runs": [{"text": "Pilot", "style": {"font_size": 24}}]},
+            "x": 20,
+            "y": 20,
+            "expected_revision": state["revision"],
+        },
+    )
+    state = await call_editor(
+        session,
+        "vector_layer_create",
+        {
+            **project,
+            "name": "Pilot shape",
+            "vector": {
+                "width": 40,
+                "height": 40,
+                "fill": "#163D77",
+                "paths": [
+                    {
+                        "knots": [
+                            {"anchor": {"x": x, "y": y}}
+                            for x, y in [(2, 2), (38, 2), (38, 38), (2, 38)]
+                        ]
+                    }
+                ],
+            },
+            "x": 20,
+            "y": 70,
+            "expected_revision": state["revision"],
+        },
+    )
+    await call_editor(session, "project_validate", project)
+    for extension in ("png", "psd"):
+        state = await call_editor(
+            session,
+            f"export_{extension}",
+            {
+                **project,
+                "output_path": f"pilot.{extension}",
+                "expected_revision": state["revision"],
+            },
+        )
+    with Image.open(workspace / "pilot.png") as preview:
+        if preview.size != (240, 160):
+            raise RuntimeError("Pilot PNG canvas dimensions changed")
+    psd = PSDImage.open(workspace / "pilot.psd")
+    if psd.size != (240, 160) or {layer.kind for layer in psd} != {"type", "shape"}:
+        raise RuntimeError("Pilot PSD lost its editable heading or shape")
+
+
 def main() -> None:
-    asyncio.run(smoke())
+    parser = argparse.ArgumentParser(description="Verify the Image Editor MCP runtime.")
+    parser.add_argument("root", nargs="?", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument(
+        "--managed", action="store_true", help="Verify a throwaway managed project."
+    )
+    options = parser.parse_args()
+    root = options.root.resolve()
+    if options.managed:
+        with TemporaryDirectory(prefix="image-editor-pilot-") as directory:
+            asyncio.run(smoke(root, Path(directory).resolve()))
+    else:
+        asyncio.run(smoke(root))
 
 
 if __name__ == "__main__":

@@ -3,9 +3,11 @@ from __future__ import annotations
 from pathlib import Path
 
 import httpx
+import pytest
 from PIL import ImageFont
 
 from image_editor_plugin import font_service as font_module
+from image_editor_plugin.errors import EditorError
 from image_editor_plugin.font_service import FontService, _local_font_paths, _LocalFace
 from image_editor_plugin.models import FontSearchOptions, FontSource, RichTextStyle
 
@@ -34,6 +36,23 @@ def test_searches_and_applies_a_local_font() -> None:
         RichTextStyle(font_id=result[0]["font_id"], font_size=37), "Local"
     )
     assert selected.getname()[0] == family
+
+
+def test_managed_font_service_uses_only_installed_fonts() -> None:
+    def reject_request(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"Managed font request made a network call to {request.url.host}")
+
+    path, family, style_name = _fixture_font()
+    with httpx.Client(transport=httpx.MockTransport(reject_request)) as client:
+        service = FontService(client)
+        service._local_faces = [_LocalFace(family, style_name, path)]
+        service.use_local_fonts_only()
+
+        assert service.search(family, FontSearchOptions())[0]["source"] == "local"
+        with pytest.raises(EditorError, match="Google Fonts are disabled"):
+            service.search(family, FontSearchOptions(source=FontSource.GOOGLE))
+        with pytest.raises(EditorError, match="Google Fonts are disabled"):
+            service.font_for_style(RichTextStyle(font_id="google:" + "a" * 64), "Managed")
 
 
 def test_searches_and_downloads_a_google_font_subset(tmp_path: Path, monkeypatch) -> None:
