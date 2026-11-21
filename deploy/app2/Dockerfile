@@ -10,7 +10,8 @@ RUN uv sync --locked --no-dev --no-editable --no-cache
 
 FROM ${PYTHON_IMAGE}
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends imagemagick-7.q16 fonts-dejavu-core \
+    && apt-get install -y --no-install-recommends \
+        imagemagick-7.q16 libmagickcore-7.q16-10-extra fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /workspace
 COPY --from=build /opt/image-editor/.venv /opt/image-editor/.venv
