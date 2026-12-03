@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import gzip
+import hashlib
+import io
 import json
 import sys
 from datetime import timedelta
@@ -11,9 +15,10 @@ from typing import Any
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from mcp.types import TextContent
+from mcp.types import BlobResourceContents, TextContent
 from PIL import Image
 from psd_tools import PSDImage
+from pydantic import AnyUrl
 
 EXPECTED = {
     "system_preflight",
@@ -112,6 +117,8 @@ async def smoke(root: Path, workspace: Path | None = None) -> None:
             raise RuntimeError("PSD export did not expose default safe-zone guides")
         if "safe_zone_margin_pixels" not in psd_properties:
             raise RuntimeError("PSD export did not expose custom safe-zone margins")
+        if psd_properties["include_layer_inspection"]["default"] is not True:
+            raise RuntimeError("PSD export did not expose default layer inspection")
         vector_schema = next(
             tool.inputSchema for tool in catalog.tools if tool.name == "vector_layer_create"
         )
@@ -161,11 +168,11 @@ async def managed_workflow(session: ClientSession, workspace: Path) -> None:
         "vector_layer_create",
         {
             **project,
-            "name": "Pilot shape",
+            "name": "Pilot backing",
             "vector": {
                 "width": 40,
                 "height": 40,
-                "fill": "#163D77",
+                "fill": "#C05B2D",
                 "paths": [
                     {
                         "knots": [
@@ -173,6 +180,29 @@ async def managed_workflow(session: ClientSession, workspace: Path) -> None:
                             for x, y in [(2, 2), (38, 2), (38, 38), (2, 38)]
                         ]
                     }
+                ],
+            },
+            "x": 20,
+            "y": 70,
+            "expected_revision": state["revision"],
+        },
+    )
+    state = await call_editor(
+        session,
+        "vector_layer_create",
+        {
+            **project,
+            "name": "Pilot shape",
+            "vector": {
+                "width": 40,
+                "height": 40,
+                "fill": "#163D77",
+                "paths": [
+                    {"knots": [{"anchor": {"x": x, "y": y}} for x, y in rect]}
+                    for rect in (
+                        [(2, 2), (38, 2), (38, 38), (2, 38)],
+                        [(12, 12), (28, 12), (28, 28), (12, 28)],
+                    )
                 ],
             },
             "x": 20,
@@ -197,6 +227,66 @@ async def managed_workflow(session: ClientSession, workspace: Path) -> None:
     psd = PSDImage.open(workspace / "pilot.psd")
     if psd.size != (240, 160) or {layer.kind for layer in psd} != {"type", "shape"}:
         raise RuntimeError("Pilot PSD lost its editable heading or shape")
+    inspection = state["outputs"]["layer_inspection"]
+    if inspection["status"] != "ready":
+        raise RuntimeError("Expected a portable inspection bundle from PSD export")
+
+    async def resource(asset: str) -> bytes:
+        result = await session.read_resource(AnyUrl(inspection["resources"][asset]))
+        content = result.contents[0]
+        if not isinstance(content, BlobResourceContents):
+            raise RuntimeError("Inspection asset must use the binary resource transport")
+        return base64.b64decode(content.blob)
+
+    manifest_bytes, png, map_gzip = await asyncio.gather(
+        resource("manifest"), resource("preview"), resource("pick-map")
+    )
+    manifest = json.loads(manifest_bytes)
+    if hashlib.sha256(manifest_bytes).hexdigest() != inspection["revision_id"]:
+        raise RuntimeError("Portable manifest revision mismatch")
+    if hashlib.sha256((workspace / "pilot.psd").read_bytes()).hexdigest() != manifest["psd_sha256"]:
+        raise RuntimeError("Inspection bundle does not match the committed PSD")
+    shape = next(layer for layer in manifest["layers"] if layer["name"] == "Pilot shape")
+    backing = next(layer for layer in manifest["layers"] if layer["name"] == "Pilot backing")
+    pick_map = gzip.decompress(map_gzip)
+    width, height = manifest["width"], manifest["height"]
+    if len(pick_map) != 2 * width * height:
+        raise RuntimeError("Bad pick map size")
+    ring = 2 * (75 * width + 25)
+    hole = 2 * (90 * width + 40)
+    if int.from_bytes(pick_map[ring : ring + 2], "little") != shape["ordinal"]:
+        raise RuntimeError("Standalone pick map did not locate the shape")
+    if int.from_bytes(pick_map[hole : hole + 2], "little") != backing["ordinal"]:
+        raise RuntimeError("A transparent hole did not pass through to the underlying layer")
+    with Image.open(io.BytesIO(png)) as preview:
+        if (
+            preview.size != psd.size
+            or preview.getpixel((25, 75)) != (22, 61, 119, 255)
+            or preview.getpixel((40, 90)) != (192, 91, 45, 255)
+        ):
+            raise RuntimeError("Standalone preview did not agree with the selected shape")
+    moved = await call_editor(
+        session,
+        "transform_position",
+        {
+            **project,
+            "layer_id": shape["id"],
+            "x": 80,
+            "y": 70,
+            "expected_revision": state["revision"],
+        },
+    )
+    new_export = await call_editor(
+        session,
+        "export_psd",
+        {**project, "output_path": "moved.psd", "expected_revision": moved["revision"]},
+    )
+    next_metadata = json.loads(
+        (workspace / new_export["outputs"]["layer_inspection"]["manifest_path"]).read_bytes()
+    )
+    new_shape = next(layer for layer in next_metadata["layers"] if layer["name"] == "Pilot shape")
+    if new_shape["id"] != shape["id"] or new_shape["bounds"] == shape["bounds"]:
+        raise RuntimeError("The moved layer did not retain its identity and change its bounds")
 
 
 def main() -> None:

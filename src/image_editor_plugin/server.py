@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import os
 import platform
 import shutil
@@ -35,6 +36,7 @@ from .envelopes import run_enveloped
 from .errors import EditorError
 from .font_service import FontService
 from .image_search import OpenAIImageSearchService
+from .layer_inspection import inspection_uris, read_inspection_asset
 from .models import (
     AIImageOptions,
     AIModelId,
@@ -189,7 +191,6 @@ def system_capabilities() -> dict[str, Any]:
                     "filters",
                     "undo/redo",
                     "asynchronous jobs",
-
                     "native Photoshop rendering acceptance",
                 ],
                 "background_removal": {
@@ -995,8 +996,9 @@ def export_psd(
     metadata_policy: MetadataPolicy = MetadataPolicy.STRIP,
     include_safe_zone_guides: bool = True,
     safe_zone_margin_pixels: int | None = None,
+    include_layer_inspection: bool = True,
 ) -> dict[str, Any]:
-    """Export PSD with editable text, vector sources and nonprinting safe-zone guides."""
+    """Export editable PSD and a portable, revision-pinned layer inspection bundle."""
 
     def action() -> dict[str, Any]:
         manifest, record = projects.export(
@@ -1009,16 +1011,48 @@ def export_psd(
             metadata_policy=metadata_policy,
             include_safe_zone_guides=include_safe_zone_guides,
             safe_zone_margin_pixels=safe_zone_margin_pixels,
+            include_layer_inspection=include_layer_inspection,
         )
+        inspection = record.parameters["layer_inspection"]
+        if inspection["status"] == "ready":
+            inspection = {
+                **inspection,
+                "resources": inspection_uris(workspace_id, record.path, inspection["revision_id"]),
+            }
         return {
             "project_id": manifest.project_id,
             "revision": manifest.revision,
             "operation_id": manifest.operations[-1].id,
-            "outputs": {"export": record},
+            "outputs": {
+                "export": record,
+                "layer_inspection": inspection,
+            },
             "warnings": [PSD_COMPATIBILITY_WARNING, *record.parameters.get("warnings", [])],
         }
 
     return run_enveloped(action)
+
+
+@mcp.resource(
+    "image-editor://layer-inspection/{workspace_id}/{path_token}/{revision}/{asset}",
+    mime_type="application/octet-stream",
+)
+def layer_inspection_resource(
+    workspace_id: str, path_token: str, revision: str, asset: str
+) -> bytes:
+    """Read the exact manifest, PNG preview, or gzip pick map of an exported PSD."""
+    try:
+        if not path_token or len(path_token) > 8192:
+            raise ValueError("Invalid artifact path")
+        relative = base64.b64decode(
+            path_token + "=" * (-len(path_token) % 4), altchars=b"-_", validate=True
+        ).decode("utf-8")
+        psd = registry.resolve(workspace_id, relative, must_exist=True)
+        if psd.suffix.casefold() != ".psd" or not psd.is_file():
+            raise ValueError("A PSD is required")
+        return read_inspection_asset(psd, revision, asset)
+    except (OSError, ValueError, EditorError):
+        raise ValueError("Layer inspection resource is unavailable") from None
 
 
 def _ai_envelope(result: AICommit) -> dict[str, Any]:

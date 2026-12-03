@@ -12,6 +12,7 @@ from time import perf_counter
 from typing import Any
 
 from filelock import FileLock, Timeout
+from PIL import Image
 
 from .background_runtime import BackgroundRuntime, RuntimeSelectionResult
 from .constants import (
@@ -32,6 +33,7 @@ from .engine import ImageInfo, ImageMagickEngine
 from .errors import EditorError, conflict, invalid, not_found, selection_failed
 from .files import atomic_write_json, sha256_file, sha256_json
 from .ids import IdProvider, TimeProvider, new_id, utc_now
+from .layer_inspection import build_inspection, inspection_directory, publish_inspection
 from .models import (
     AIConversationRecord,
     AIConversationTurn,
@@ -1542,6 +1544,7 @@ class ProjectService:
         metadata_policy: MetadataPolicy = MetadataPolicy.STRIP,
         include_safe_zone_guides: bool = True,
         safe_zone_margin_pixels: int | None = None,
+        include_layer_inspection: bool = True,
     ) -> tuple[ProjectManifest, ExportRecord]:
         project_dir = self._project_dir(workspace_id, project_path, must_exist=True)
         output = self.registry.resolve(workspace_id, output_path, must_exist=False)
@@ -1562,20 +1565,36 @@ class ProjectService:
             raise invalid("PSD export only supports metadata_policy=strip.")
         output.parent.mkdir(parents=True, exist_ok=True)
         psd_result: PsdExportResult | None = None
+        inspection: dict[str, Any] | None = None
+        export_id = self.id_provider("exp")
+        root = self.registry.root(workspace_id)
         with self._lock(project_dir):
             manifest = self._load(project_dir)
             self._expect_revision(manifest, expected_revision)
             stage = self._stage_path(project_dir, output.suffix.casefold())
             try:
                 if image_format is ImageFormat.PSD:
+                    sources = self._psd_layers(project_dir, manifest)
                     psd_result = self.psd_exporter.export(
                         stage,
                         manifest.canvas.width,
                         manifest.canvas.height,
                         manifest.canvas.background,
-                        self._psd_layers(project_dir, manifest),
+                        sources,
                         include_safe_zone_guides=include_safe_zone_guides,
                         safe_zone_margin_pixels=safe_zone_margin_pixels,
+                    )
+                    digest = sha256_file(stage)
+                    inspection = self._commit_psd_export(
+                        root,
+                        output,
+                        stage,
+                        overwrite,
+                        manifest,
+                        sources,
+                        export_id,
+                        digest,
+                        include_layer_inspection,
                     )
                 else:
                     self.engine.render(
@@ -1588,10 +1607,10 @@ class ProjectService:
                         jpeg_background=background,
                         metadata_strip=metadata_policy is MetadataPolicy.STRIP,
                     )
-                self._commit_export_file(stage, output, overwrite)
+                    digest = sha256_file(stage)
+                    self._commit_export_file(stage, output, overwrite)
             finally:
                 stage.unlink(missing_ok=True)
-            root = self.registry.root(workspace_id)
             parameters: dict[str, Any] = {
                 "quality": quality,
                 "chroma_subsampling": "4:2:0" if image_format is ImageFormat.JPEG else None,
@@ -1608,6 +1627,7 @@ class ProjectService:
                         "backend": psd_result.backend,
                         "validation": psd_result.validation,
                         "native_fallback_from": psd_result.fallback_from,
+                        "layer_inspection": inspection,
                         "warnings": list(psd_result.warnings),
                         "safe_zone_guides": [
                             {
@@ -1619,10 +1639,10 @@ class ProjectService:
                     }
                 )
             record = ExportRecord(
-                id=self.id_provider("exp"),
+                id=export_id,
                 format=image_format,
                 path=relative_to_root(output, root),
-                sha256=sha256_file(output),
+                sha256=digest,
                 width=manifest.canvas.width,
                 height=manifest.canvas.height,
                 parameters=parameters,
@@ -1639,6 +1659,60 @@ class ProjectService:
             manifest.operations.append(operation)
             self._commit(project_dir, manifest)
             return manifest, record
+
+    def _commit_psd_export(
+        self,
+        root: Path,
+        output: Path,
+        stage: Path,
+        overwrite: bool,
+        manifest: ProjectManifest,
+        sources: list[PsdLayerSource],
+        export_id: str,
+        digest: str,
+        include_inspection: bool,
+    ) -> dict[str, Any]:
+        bundle = inspection_directory(output)
+        disabled = {"status": "disabled" if not include_inspection else "unavailable"}
+        if not include_inspection and not bundle.exists():
+            self._commit_export_file(stage, output, overwrite)
+            return disabled
+        try:
+            if bundle.is_symlink():
+                raise OSError("Layer inspection directory must be a real directory")
+            bundle.mkdir(exist_ok=True)
+        except OSError:
+            # A PSD remains usable when its optional companion cannot be created.
+            self._commit_export_file(stage, output, overwrite)
+            return disabled
+
+        lock = FileLock(str(bundle / ".publish.lock"), timeout=30)
+        if Path(lock.lock_file).is_symlink():
+            raise invalid("The layer inspection publishing lock is unavailable.")
+        try:
+            with lock:
+                if output.exists() and not overwrite:
+                    raise conflict("The export already exists; explicit overwrite is required.")
+                current = bundle / "current.json"
+                current.unlink(missing_ok=True)
+                self._commit_export_file(stage, output, overwrite)
+                if not include_inspection:
+                    return disabled
+                try:
+                    revision = build_inspection(bundle, manifest, sources, export_id, digest)
+                    publish_inspection(bundle, revision)
+                except (OSError, ValueError, Image.DecompressionBombError):
+                    return disabled
+        except Timeout as exc:
+            raise conflict("Another PSD export is publishing to the same destination.") from exc
+        return {
+            "status": "ready",
+            "schema_version": 1,
+            "revision_id": revision,
+            "manifest_path": relative_to_root(bundle / revision / "manifest.json", root),
+            "preview_path": relative_to_root(bundle / revision / "preview.png", root),
+            "pick_map_path": relative_to_root(bundle / revision / "pick-map.u16.gz", root),
+        }
 
     def _derive(
         self,

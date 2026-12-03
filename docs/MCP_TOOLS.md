@@ -33,6 +33,9 @@ All tools return one envelope with `ok`, `job_id: null`, identifiers, `outputs`,
 | `poster_safe_zone_check` | Renders a safe-zone overlay and checks critical layer bounds |
 | `export_png` / `export_jpeg` / `export_psd` | Writes and records an atomic delivery export |
 
+PSD exports expose a [portable layer inspection bundle](PSD_LAYER_INSPECTION.md)
+with workspace paths and MCP resources.
+
 Every project tool requires `workspace_id` and workspace-relative `project_path`.
 Mutations require `expected_revision`; stale callers receive `CONFLICT`. Document resize
 requires `content_policy: scale_all | canvas_only`. JPEG requires an explicit background.

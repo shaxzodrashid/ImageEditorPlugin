@@ -1,0 +1,166 @@
+{
+  "$defs": {
+    "InspectionAsset": {
+      "properties": {
+        "sha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sha256"
+      ],
+      "title": "InspectionAsset",
+      "type": "object"
+    },
+    "InspectionLayer": {
+      "properties": {
+        "id": {
+          "pattern": "^lyr_[0-9a-f-]{36}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "ordinal": {
+          "maximum": 256,
+          "minimum": 1,
+          "title": "Ordinal",
+          "type": "integer"
+        },
+        "name": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "bounds": {
+          "maxItems": 4,
+          "minItems": 4,
+          "prefixItems": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "Bounds",
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "ordinal",
+        "name",
+        "bounds"
+      ],
+      "title": "InspectionLayer",
+      "type": "object"
+    },
+    "InspectionPickMap": {
+      "properties": {
+        "sha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        },
+        "encoding": {
+          "const": "gzip-u16le-row-major",
+          "default": "gzip-u16le-row-major",
+          "title": "Encoding",
+          "type": "string"
+        },
+        "decoded_sha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Decoded Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sha256",
+        "decoded_sha256"
+      ],
+      "title": "InspectionPickMap",
+      "type": "object"
+    }
+  },
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "default": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "document_id": {
+      "pattern": "^prj_[0-9a-f-]{36}$",
+      "title": "Document Id",
+      "type": "string"
+    },
+    "source_revision": {
+      "minimum": 0,
+      "title": "Source Revision",
+      "type": "integer"
+    },
+    "export_id": {
+      "pattern": "^exp_[0-9a-f-]{36}$",
+      "title": "Export Id",
+      "type": "string"
+    },
+    "psd_sha256": {
+      "pattern": "^[a-f0-9]{64}$",
+      "title": "Psd Sha256",
+      "type": "string"
+    },
+    "width": {
+      "maximum": 1536,
+      "minimum": 1,
+      "title": "Width",
+      "type": "integer"
+    },
+    "height": {
+      "maximum": 1536,
+      "minimum": 1,
+      "title": "Height",
+      "type": "integer"
+    },
+    "alpha_threshold": {
+      "const": 16,
+      "default": 16,
+      "title": "Alpha Threshold",
+      "type": "integer"
+    },
+    "preview": {
+      "$ref": "#/$defs/InspectionAsset"
+    },
+    "pick_map": {
+      "$ref": "#/$defs/InspectionPickMap"
+    },
+    "layers": {
+      "items": {
+        "$ref": "#/$defs/InspectionLayer"
+      },
+      "maxItems": 256,
+      "title": "Layers",
+      "type": "array"
+    }
+  },
+  "required": [
+    "document_id",
+    "source_revision",
+    "export_id",
+    "psd_sha256",
+    "width",
+    "height",
+    "preview",
+    "pick_map",
+    "layers"
+  ],
+  "title": "LayerInspectionManifest",
+  "type": "object"
+}

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.2 — portable PSD layer inspection
+
+- Emit a versioned inspection manifest, PNG preview and gzip pick map
+  from the editable PSD's source snapshot.
+- Make pinned inspection artifacts available through MCP resources and
+  workspace-relative paths.
+
 ## 0.9.1 (pilot candidate)
 
 - Add an opt-in managed MCP mode scoped to an operator-selected project directory, with local tools
