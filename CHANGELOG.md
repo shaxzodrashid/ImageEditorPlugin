@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.3 — Marketplace version metadata
+
+- Restore the required timestamp suffix in the Codex plugin manifest. The
+  portable PSD inspection contract is the same as v0.9.2.
+
 ## 0.9.2 — portable PSD layer inspection
 
 - Emit a versioned inspection manifest, PNG preview and gzip pick map
