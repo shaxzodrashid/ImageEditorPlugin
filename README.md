@@ -204,8 +204,9 @@ editor_git show "$editor_commit:deploy/app2/rollout-managed.sh" | bash -s -- "$e
 
 The rollout builds and tests the rootless worker overlay, keeps the hosted Marketplace package
 identity, and uses the existing app2 cutover for the same backend commit. Wait for queued or
-running turns to finish if the idle check stops the rollout. Success prints
-`APP2_PSD_ROLLOUT=passed` after verifying the loopback and public API.
+running turns to finish if the idle check stops the rollout. The public OpenAPI check requests a
+compressed response and allows up to three attempts of 180 seconds. The rollout verifies complete
+OpenAPI documents and the PSD inspection routes before printing `APP2_PSD_ROLLOUT=passed`.
 
 ## Safe workflow
 
