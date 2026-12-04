@@ -11,6 +11,7 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
+from pydantic import Field
 
 from .ai_service import AICommit, AIService
 from .constants import (
@@ -49,7 +50,10 @@ from .models import (
     ImageFormat,
     ImageSearchOptions,
     LayerDecompositionOptions,
+    LayerPatch,
     MetadataPolicy,
+    OperationRecord,
+    ProjectManifest,
     ResizeFilter,
     RichTextLayerOptions,
     SelectionMethod,
@@ -183,13 +187,15 @@ def system_capabilities() -> dict[str, Any]:
                     "editable gradient-text spans with saved glyph atlases",
                     "editable vector shapes and named vector icons",
                     "nonprinting PSD safe-zone guides",
+                    "edit, duplicate, reorder and remove layers",
+                    "reversible layer crops, resizing, rotation and masks",
+                    "editable Levels, Hue/Saturation and Drop Shadow",
+                    "project undo, redo and PNG/PSD export restoration",
                 ],
                 "deferred": [
                     "PSB",
-                    "general per-layer mask authoring",
                     "general project groups",
                     "filters",
-                    "undo/redo",
                     "asynchronous jobs",
                     "native Photoshop rendering acceptance",
                 ],
@@ -201,7 +207,7 @@ def system_capabilities() -> dict[str, Any]:
                         "id": BACKGROUND_MODEL_ID,
                         "sha256": BACKGROUND_MODEL_SHA256,
                     },
-                    "editable_per_layer_masks": False,
+                    "editable_per_layer_masks": True,
                 },
                 "limits": {
                     "compressed_input_bytes": MAX_COMPRESSED_INPUT_BYTES,
@@ -461,10 +467,99 @@ def project_inspect(workspace_id: str, project_path: str) -> dict[str, Any]:
         return {
             "project_id": manifest.project_id,
             "revision": manifest.revision,
-            "outputs": {"manifest": manifest},
+            "outputs": {
+                "manifest": manifest,
+                "layer_edits": projects.inspect_layer_edits(manifest),
+            },
         }
 
     return run_enveloped(action)
+
+
+def _edit_result(
+    manifest: ProjectManifest, operation: OperationRecord, **outputs: Any
+) -> dict[str, Any]:
+    history = manifest.edit_history
+    return {
+        "project_id": manifest.project_id,
+        "revision": manifest.revision,
+        "operation_id": operation.id,
+        "outputs": {
+            **outputs,
+            "can_undo": history is not None and history.cursor > 0,
+            "can_redo": history is not None and history.cursor < len(history.timeline) - 1,
+        },
+    }
+
+
+@mcp.tool(annotations=WRITE)
+def project_update(
+    workspace_id: str,
+    project_path: str,
+    expected_revision: int,
+    name: str | None = Field(default=None, min_length=1, max_length=128),
+    background: str | None = None,
+) -> dict[str, Any]:
+    """Update the project name or canvas background as an undoable edit."""
+    return run_enveloped(
+        lambda: _edit_result(
+            *projects.update_project(
+                workspace_id,
+                project_path,
+                expected_revision,
+                name,
+                background,
+            )
+        )
+    )
+
+
+@mcp.tool(annotations=WRITE)
+def project_undo(workspace_id: str, project_path: str, expected_revision: int) -> dict[str, Any]:
+    """Restore the previous canvas and layers, keeping assets and exports available."""
+    return run_enveloped(
+        lambda: _edit_result(
+            *projects.restore_document(
+                workspace_id,
+                project_path,
+                expected_revision,
+                "undo",
+            )
+        )
+    )
+
+
+@mcp.tool(annotations=WRITE)
+def project_redo(workspace_id: str, project_path: str, expected_revision: int) -> dict[str, Any]:
+    """Reapply an undone edit in the project history."""
+    return run_enveloped(
+        lambda: _edit_result(
+            *projects.restore_document(
+                workspace_id,
+                project_path,
+                expected_revision,
+                "redo",
+            )
+        )
+    )
+
+
+@mcp.tool(annotations=WRITE)
+def project_restore_export(
+    workspace_id: str, project_path: str, export_id: str, expected_revision: int
+) -> dict[str, Any]:
+    """Restore the workspace snapshot of an export by ID as an undoable edit."""
+    return run_enveloped(
+        lambda: _edit_result(
+            *projects.restore_document(
+                workspace_id,
+                project_path,
+                expected_revision,
+                "restore_export",
+                export_id,
+            )
+        )
+    )
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -643,6 +738,68 @@ def layer_add(
             "operation_id": operation.id,
             "outputs": {"layer": layer},
         }
+
+    return run_enveloped(action)
+
+
+@mcp.tool(annotations=WRITE)
+def layer_edit(
+    workspace_id: str, project_path: str, layer_id: str, changes: LayerPatch, expected_revision: int
+) -> dict[str, Any]:
+    """Edit a layer in place. Arrays replace prior settings. A null mask or shadow removes it."""
+
+    def action() -> dict[str, Any]:
+        manifest, layer, operation = projects.edit_layer(
+            workspace_id,
+            project_path,
+            layer_id,
+            changes,
+            expected_revision,
+        )
+        return _edit_result(manifest, operation, layer=layer)
+
+    return run_enveloped(action)
+
+
+@mcp.tool(annotations=WRITE)
+def layer_duplicate(
+    workspace_id: str,
+    project_path: str,
+    layer_id: str,
+    expected_revision: int,
+    name: str | None = Field(default=None, min_length=1, max_length=128),
+) -> dict[str, Any]:
+    """Duplicate a layer above its original with independent editable settings."""
+
+    def action() -> dict[str, Any]:
+        manifest, layer, operation = projects.change_layer_stack(
+            workspace_id,
+            project_path,
+            layer_id,
+            expected_revision,
+            "duplicate",
+            name,
+        )
+        return _edit_result(manifest, operation, layer=layer)
+
+    return run_enveloped(action)
+
+
+@mcp.tool(annotations=WRITE)
+def layer_remove(
+    workspace_id: str, project_path: str, layer_id: str, expected_revision: int
+) -> dict[str, Any]:
+    """Remove a layer through project history so it can be restored with undo."""
+
+    def action() -> dict[str, Any]:
+        manifest, layer, operation = projects.change_layer_stack(
+            workspace_id,
+            project_path,
+            layer_id,
+            expected_revision,
+            "remove",
+        )
+        return _edit_result(manifest, operation, layer_id=layer.id)
 
     return run_enveloped(action)
 
@@ -945,7 +1102,7 @@ def export_png(
             "project_id": manifest.project_id,
             "revision": manifest.revision,
             "operation_id": manifest.operations[-1].id,
-            "outputs": {"export": record},
+            "outputs": {"export": record, "project_path": project_path},
         }
 
     return run_enveloped(action)
@@ -1025,6 +1182,7 @@ def export_psd(
             "operation_id": manifest.operations[-1].id,
             "outputs": {
                 "export": record,
+                "project_path": project_path,
                 "layer_inspection": inspection,
             },
             "warnings": [PSD_COMPATIBILITY_WARNING, *record.parameters.get("warnings", [])],

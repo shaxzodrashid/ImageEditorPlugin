@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -692,6 +692,137 @@ class SelectionRecord(StrictModel):
     created_at: datetime
 
 
+class CropEdit(StrictModel):
+    kind: Literal["crop"] = "crop"
+    x: int = Field(ge=0)
+    y: int = Field(ge=0)
+    width: int = Field(ge=1, le=MAX_DIMENSION)
+    height: int = Field(ge=1, le=MAX_DIMENSION)
+
+
+class ResizeEdit(StrictModel):
+    kind: Literal["resize"] = "resize"
+    width: int = Field(ge=1, le=MAX_DIMENSION)
+    height: int = Field(ge=1, le=MAX_DIMENSION)
+    filter: ResizeFilter = ResizeFilter.LANCZOS
+    aspect_policy: AspectPolicy = AspectPolicy.EXACT
+
+
+class RotateEdit(StrictModel):
+    kind: Literal["rotate"] = "rotate"
+    degrees: float = Field(ge=-180, le=180, description="Clockwise about the layer center.")
+
+
+LayerTransform = Annotated[CropEdit | ResizeEdit | RotateEdit, Field(discriminator="kind")]
+
+
+class LayerMask(StrictModel):
+    enabled: bool = True
+    invert: bool = False
+    feather: float = Field(default=0, ge=0, le=250)
+
+
+class SelectionLayerMask(LayerMask):
+    kind: Literal["selection"] = "selection"
+    selection_id: str = Field(pattern=r"^sel_[0-9a-f-]{36}$")
+
+
+class ShapeLayerMask(LayerMask):
+    kind: Literal["rectangle", "ellipse"]
+    bounds: SelectionBounds
+
+
+LayerMaskOptions = Annotated[SelectionLayerMask | ShapeLayerMask, Field(discriminator="kind")]
+
+
+class LevelsEdit(StrictModel):
+    kind: Literal["levels"] = "levels"
+    enabled: bool = True
+    input_black: int = Field(default=0, ge=0, le=253)
+    input_white: int = Field(default=255, ge=2, le=255)
+    gamma: float = Field(default=1, ge=0.1, le=9.99, multiple_of=0.01)
+    output_black: int = Field(default=0, ge=0, le=255)
+    output_white: int = Field(default=255, ge=0, le=255)
+
+    @model_validator(mode="after")
+    def increasing_input(self) -> LevelsEdit:
+        if self.input_black >= self.input_white:
+            raise ValueError("Levels input_black must be less than input_white.")
+        return self
+
+
+class HueSaturationEdit(StrictModel):
+    kind: Literal["hue_saturation"] = "hue_saturation"
+    enabled: bool = True
+    hue: int = Field(default=0, ge=-180, le=180)
+    saturation: int = Field(default=0, ge=-100, le=100)
+    lightness: int = Field(default=0, ge=-100, le=100)
+
+
+LayerAdjustment = Annotated[LevelsEdit | HueSaturationEdit, Field(discriminator="kind")]
+
+
+class DropShadowEdit(StrictModel):
+    enabled: bool = True
+    color: str = Field(default="#000000", pattern=r"^#[0-9a-fA-F]{6}$")
+    opacity: int = Field(default=50, ge=0, le=100)
+    angle: int = Field(default=135, ge=-180, le=180)
+    distance: int = Field(default=5, ge=0, le=250)
+    size: int = Field(default=5, ge=0, le=250)
+    spread: int = Field(default=0, ge=0, le=100)
+
+
+class LayerEdits(StrictModel):
+    source_asset_id: str = Field(pattern=r"^ast_[0-9a-f-]{36}$")
+    transforms: list[LayerTransform] = Field(default_factory=list)
+    mask: LayerMaskOptions | None = None
+    adjustments: list[LayerAdjustment] = Field(default_factory=list, max_length=16)
+    shadow: DropShadowEdit | None = None
+
+
+class ImageLayerContent(StrictModel):
+    kind: Literal["image"]
+    asset_id: str = Field(pattern=r"^ast_[0-9a-f-]{36}$")
+
+
+class TextLayerContent(StrictModel):
+    kind: Literal["text"]
+    text: RichTextLayerOptions
+
+
+class VectorLayerContent(StrictModel):
+    kind: Literal["vector"]
+    vector: VectorLayerOptions
+
+
+class LayerPatch(StrictModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    x: int | None = None
+    y: int | None = None
+    opacity: float | None = Field(default=None, ge=0, le=1)
+    visible: bool | None = None
+    index: int | None = Field(default=None, ge=0, le=MAX_LAYERS - 1)
+    content: (
+        Annotated[
+            ImageLayerContent | TextLayerContent | VectorLayerContent, Field(discriminator="kind")
+        ]
+        | None
+    ) = None
+    transforms: list[LayerTransform] | None = None
+    mask: LayerMaskOptions | None = None
+    adjustments: list[LayerAdjustment] | None = Field(default=None, max_length=16)
+    shadow: DropShadowEdit | None = None
+
+    @model_validator(mode="after")
+    def supplied_changes(self) -> LayerPatch:
+        if not self.model_fields_set:
+            raise ValueError("Supply at least one layer change.")
+        for key in self.model_fields_set - {"mask", "shadow"}:
+            if getattr(self, key) is None:
+                raise ValueError(f"{key} cannot be null.")
+        return self
+
+
 class LayerRecord(StrictModel):
     id: str = Field(pattern=r"^lyr_[0-9a-f-]{36}$")
     name: str = Field(min_length=1, max_length=128)
@@ -701,6 +832,27 @@ class LayerRecord(StrictModel):
     opacity: float = Field(default=1.0, ge=0.0, le=1.0)
     visible: bool = True
     blend_mode: BlendMode = BlendMode.NORMAL
+    edits: LayerEdits | None = None
+
+
+class DocumentSnapshot(StrictModel):
+    name: str = Field(min_length=1, max_length=128)
+    canvas: Canvas
+    layers: list[LayerRecord] = Field(max_length=MAX_LAYERS)
+
+
+class EditHistory(StrictModel):
+    snapshots: dict[str, DocumentSnapshot]
+    timeline: list[str] = Field(min_length=1)
+    cursor: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def valid_timeline(self) -> EditHistory:
+        if self.cursor >= len(self.timeline) or any(
+            key not in self.snapshots for key in self.timeline
+        ):
+            raise ValueError("Edit history references an invalid snapshot.")
+        return self
 
 
 class OperationRecord(StrictModel):
@@ -726,6 +878,8 @@ class ExportRecord(StrictModel):
     height: int
     parameters: dict[str, Any]
     created_at: datetime
+    source_revision: int | None = Field(default=None, ge=0)
+    snapshot_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class ProjectManifest(StrictModel):
@@ -743,6 +897,7 @@ class ProjectManifest(StrictModel):
     operations: list[OperationRecord] = Field(default_factory=list)
     exports: list[ExportRecord] = Field(default_factory=list)
     ai_conversations: list[AIConversationRecord] = Field(default_factory=list)
+    edit_history: EditHistory | None = None
 
     @field_validator("assets")
     @classmethod
@@ -753,11 +908,8 @@ class ProjectManifest(StrictModel):
 
     @model_validator(mode="after")
     def validate_references(self) -> ProjectManifest:
-        asset_ids = {asset.id for asset in self.assets}
-        if any(layer.asset_id not in asset_ids for layer in self.layers):
-            raise ValueError("layer references an unknown asset")
-        asset_roles = {asset.id: asset.role for asset in self.assets}
         by_id = {asset.id: asset for asset in self.assets}
+        asset_ids = by_id.keys()
         for asset in self.assets:
             content = asset.text_content
             if content is not None and content.atlas_asset_id is not None:
@@ -770,20 +922,44 @@ class ProjectManifest(StrictModel):
                         or fragment.atlas_y + fragment.height > atlas.height
                     ):
                         raise ValueError("text fragment exceeds its preview atlas")
-        if any(asset_roles[layer.asset_id] is not AssetRole.IMAGE for layer in self.layers):
-            raise ValueError("pixel layer references a non-image asset")
-        if len({layer.id for layer in self.layers}) != len(self.layers):
-            raise ValueError("layer IDs must be unique")
         if len({selection.id for selection in self.selections}) != len(self.selections):
             raise ValueError("selection IDs must be unique")
+        selections = {selection.id: selection for selection in self.selections}
+        layer_lists = [self.layers]
+        if self.edit_history is not None:
+            layer_lists.extend(snapshot.layers for snapshot in self.edit_history.snapshots.values())
+        for layers in layer_lists:
+            if len({layer.id for layer in layers}) != len(layers):
+                raise ValueError("layer IDs must be unique")
+            for layer in layers:
+                image = by_id.get(layer.asset_id)
+                if image is None or image.role is not AssetRole.IMAGE:
+                    raise ValueError("layer references an invalid image asset")
+                if layer.edits is None:
+                    continue
+                source = by_id.get(layer.edits.source_asset_id)
+                if source is None or source.role is not AssetRole.IMAGE:
+                    raise ValueError("layer references an invalid source asset")
+                mask_edit = layer.edits.mask
+                if isinstance(mask_edit, SelectionLayerMask):
+                    selection = selections.get(mask_edit.selection_id)
+                    if selection is None or selection.source_asset_id != source.id:
+                        raise ValueError("layer mask belongs to a different source asset")
+        for export in self.exports:
+            if export.snapshot_id is not None and (
+                self.edit_history is None
+                or export.snapshot_id not in self.edit_history.snapshots
+                or export.source_revision is None
+            ):
+                raise ValueError("export references an invalid edit snapshot")
         for selection in self.selections:
             if (
                 selection.source_asset_id not in asset_ids
                 or selection.mask_asset_id not in asset_ids
             ):
                 raise ValueError("selection references an unknown asset")
-            mask = next(asset for asset in self.assets if asset.id == selection.mask_asset_id)
-            source = next(asset for asset in self.assets if asset.id == selection.source_asset_id)
+            mask = by_id[selection.mask_asset_id]
+            source = by_id[selection.source_asset_id]
             if mask.role is not AssetRole.SELECTION_MASK:
                 raise ValueError("selection mask asset has the wrong role")
             if (mask.width, mask.height) != (source.width, source.height):

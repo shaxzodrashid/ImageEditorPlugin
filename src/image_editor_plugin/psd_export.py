@@ -10,6 +10,7 @@ from typing import Any, Literal, cast
 
 from .constants import OPERATION_TIMEOUT_SECONDS
 from .errors import EditorError
+from .layer_edits import LayerGeometry
 from .models import ErrorDetail
 from .safe_zone import safe_zone_guides
 
@@ -27,6 +28,18 @@ PsdBackendPreference = Literal["auto", "portable", "native"]
 
 
 @dataclass(frozen=True, slots=True)
+class PsdEditSource:
+    source: str
+    geometry: LayerGeometry
+    mask: dict[str, Any] | None
+    selection_source: str | None
+    adjustments: list[dict[str, Any]]
+    text_content: dict[str, Any] | None
+    vector_content: dict[str, Any] | None
+    text_atlas_source: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class PsdLayerSource:
     """Immutable layer pixels with optional native editable source information."""
 
@@ -40,6 +53,8 @@ class PsdLayerSource:
     vector_content: dict[str, Any] | None = None
     vector_source: str | None = None
     text_atlas_source: str | None = None
+    editable_source: PsdEditSource | None = None
+    shadow: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +94,7 @@ class PsdExporter:
         *,
         include_safe_zone_guides: bool = True,
         safe_zone_margin_pixels: int | None = None,
+        merged_preview: Path | None = None,
     ) -> PsdExportResult:
         if width > PSD_MAX_DIMENSION or height > PSD_MAX_DIMENSION:
             raise EditorError(
@@ -107,10 +123,12 @@ class PsdExporter:
             "canvas_background": canvas_background,
             "layers": [{**asdict(layer), "source": str(layer.source)} for layer in layers],
             "guides": guides,
+            "merged_preview": str(merged_preview) if merged_preview is not None else None,
         }
         # The optional accelerator only encodes pixels. Never send editable identities to it.
         if self._should_try_native() and not any(
-            layer.text_content or layer.vector_content for layer in layers
+            layer.text_content or layer.vector_content or layer.editable_source or layer.shadow
+            for layer in layers
         ):
             if self._native_probe_succeeds():
                 if self._run_export_worker("image_editor_plugin.native_psd_worker", payload):

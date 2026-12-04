@@ -31,6 +31,10 @@ EXPECTED = {
     "ai_continue_edit",
     "ai_decompose_layers",
     "project_create",
+    "project_update",
+    "project_undo",
+    "project_redo",
+    "project_restore_export",
     "project_inspect",
     "project_validate",
     "asset_import",
@@ -38,6 +42,9 @@ EXPECTED = {
     "object_select",
     "background_remove",
     "layer_add",
+    "layer_edit",
+    "layer_duplicate",
+    "layer_remove",
     "text_layer_create",
     "vector_layer_create",
     "font_search",
@@ -211,6 +218,7 @@ async def managed_workflow(session: ClientSession, workspace: Path) -> None:
         },
     )
     await call_editor(session, "project_validate", project)
+    export_ids = {}
     for extension in ("png", "psd"):
         state = await call_editor(
             session,
@@ -221,6 +229,7 @@ async def managed_workflow(session: ClientSession, workspace: Path) -> None:
                 "expected_revision": state["revision"],
             },
         )
+        export_ids[extension] = state["outputs"]["export"]["id"]
     with Image.open(workspace / "pilot.png") as preview:
         if preview.size != (240, 160):
             raise RuntimeError("Pilot PNG canvas dimensions changed")
@@ -287,6 +296,51 @@ async def managed_workflow(session: ClientSession, workspace: Path) -> None:
     new_shape = next(layer for layer in next_metadata["layers"] if layer["name"] == "Pilot shape")
     if new_shape["id"] != shape["id"] or new_shape["bounds"] == shape["bounds"]:
         raise RuntimeError("The moved layer did not retain its identity and change its bounds")
+    state = await call_editor(
+        session,
+        "layer_edit",
+        {
+            **project,
+            "layer_id": shape["id"],
+            "expected_revision": new_export["revision"],
+            "changes": {
+                "mask": {"kind": "ellipse", "bounds": {"x": 2, "y": 2, "width": 36, "height": 36}},
+                "transforms": [{"kind": "rotate", "degrees": 12}],
+                "adjustments": [{"kind": "levels", "gamma": 0.75}],
+                "shadow": {"distance": 5, "size": 3},
+            },
+        },
+    )
+    state = await call_editor(
+        session,
+        "export_psd",
+        {
+            **project,
+            "output_path": "effects.psd",
+            "expected_revision": state["revision"],
+        },
+    )
+    effects = PSDImage.open(workspace / "effects.psd")
+    editable = next(layer for layer in effects if layer.name == "Pilot shape")
+    child = PSDImage.open(io.BytesIO(editable.smart_object.data))
+    if [layer.kind for layer in child] != ["shape", "levels"] or not child[0].has_mask():
+        raise RuntimeError("PSD lost its editable shape, mask, or adjustment")
+    for export_id in export_ids.values():
+        state = await call_editor(
+            session,
+            "project_restore_export",
+            {
+                **project,
+                "export_id": export_id,
+                "expected_revision": state["revision"],
+            },
+        )
+        inspection = (await call_editor(session, "project_inspect", project))["outputs"]
+        original = next(
+            layer for layer in inspection["manifest"]["layers"] if layer["id"] == shape["id"]
+        )
+        if original["x"] != 20 or inspection["layer_edits"][shape["id"]]["adjustments"]:
+            raise RuntimeError("Restoring a delivery changed its original layer state")
 
 
 def main() -> None:

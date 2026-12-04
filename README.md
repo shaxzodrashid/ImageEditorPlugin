@@ -86,8 +86,10 @@ holes, fills, gradients, strokes, and named vector-icon identity in native PSD s
 Selected Type and shape fixtures have also been opened and edited in Photopea. Designer
 acceptance is user-reported; it is separate from automated native verification. Multicolor icons and unevenly resized strokes
 preserve their source vectors inside embedded PSDs; double-click the container to edit them.
-PSB, general mask authoring, general project groups, filters,
-undo/redo, and background jobs remain pending. See [PSD layer fidelity](docs/PSD_LAYER_FIDELITY.md).
+`layer_edit` revises existing layers, their source content, reversible transforms, masks, Levels,
+Hue/Saturation, and Drop Shadow. Every new PNG and PSD export records an editable checkpoint in
+the original workspace project. Use `project_restore_export` to resume from that state, or use
+undo and redo to move through edits. See the [MCP editing workflow](docs/MCP_TOOLS.md#edit-an-existing-design).
 
 Native Photoshop compatibility has a dedicated opt-in release gate. On an idle licensed Windows
 host with Photoshop **27.8**, run the following in PowerShell:
@@ -184,6 +186,26 @@ the synthetic workflow under Docker and Bubblewrap. When both checks pass, run
 with the reported `PILOT_STAGE` directory and the running service's Codex path and SHA-256.
 The CLI canary uses a separate Codex home and a synthetic project. Both scripts leave the live
 ProboxAI service and its Codex configuration untouched.
+
+### Deploy to the hosted ProboxAI worker
+
+Use the app2 root Bash console with ProboxAI `v0.4.13` active. Set `editor_commit` to the full
+published Image Editor commit and run its managed rollout script.
+
+```bash
+set -euo pipefail
+editor_repo=/srv/proboxai/image-editor-src
+editor_commit=REPLACE_WITH_FULL_IMAGE_EDITOR_COMMIT
+editor_git() { git -c safe.directory="$editor_repo" -C "$editor_repo" "$@"; }
+editor_git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+editor_git merge-base --is-ancestor "$editor_commit" refs/remotes/origin/main
+editor_git show "$editor_commit:deploy/app2/rollout-managed.sh" | bash -s -- "$editor_commit"
+```
+
+The rollout builds and tests the rootless worker overlay, keeps the hosted Marketplace package
+identity, and uses the existing app2 cutover for the same backend commit. Wait for queued or
+running turns to finish if the idle check stops the rollout. Success prints
+`APP2_PSD_ROLLOUT=passed` after verifying the loopback and public API.
 
 ## Safe workflow
 

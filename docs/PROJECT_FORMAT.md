@@ -13,12 +13,22 @@ exports/
 logs/
 ```
 
-`manifest.json` is generated from the authoritative Pydantic model and records schema/plugin
+`manifest.json` follows the authoritative Pydantic model and records schema/plugin
 versions, project revision, 8-bit sRGB canvas settings, immutable assets, bottom-to-top
 pixel layers, immutable selections, append-only operations, AI conversations, and exports with
-checksums and provenance. Schema `1.7.0` includes optional `vector_content` with independently
-painted parts alongside `text_content` on image assets. Older manifests and the existing selection
-and asset-role fields remain supported.
+checksums and provenance. Schema `1.8.0` adds optional layer edit settings and document history.
+Older manifests load with their current design as the starting checkpoint. Known crop, resize,
+and cutout operations can recover their source relationships from the operation log.
+
+`layer.asset_id` identifies the current pixels. `layer.edits` links the original asset to ordered
+geometry, an optional mask, adjustments, and a drop shadow. Editing a layer keeps its ID and
+creates or reuses immutable pixels. Source masks and adjustments apply before geometry, and the
+shadow uses the resulting silhouette. Text and vector assets retain their full creation settings.
+
+History snapshots contain the name, canvas, and ordered layers with their asset references. The
+history cursor tracks undo and redo independently of the monotonically increasing revision.
+PNG and PSD exports record their source revision and snapshot ID. Restore uses that checkpoint
+in the original workspace, keeps the previous state available to undo, and retains all export records.
 
 Each selection links one immutable source asset to a same-dimension grayscale mask asset. It
 records the requested/resolved method, execution policy, installed runtime profile, provider
@@ -58,7 +68,9 @@ Derived identity hashes the input checksum, resolved parameters, engine name, an
 
 PSD delivery exports preserve names, order, positions, opacity, visibility, and exact RGBA
 preview pixels. Solid-fill text assets become Type layers with character styles and paragraph
-settings. Cropped text adds a viewport mask. Raster images retain their cropped pixels. Text
+settings. Cropped text adds a viewport mask. Transformed raster layers preserve their original
+pixels in embedded Smart Objects. Source masks and clipped adjustments travel inside the object,
+and the crop viewport and Drop Shadow are native controls on the outer layer. Text
 containing gradient runs uses a named container of native Type spans and gradient effects; all
 original settings remain in the project. Vector assets retain paths and paint in `vector_content` and export
 as native shape layers. Named vector icons also retain `kind=icon` and `icon_name` in project

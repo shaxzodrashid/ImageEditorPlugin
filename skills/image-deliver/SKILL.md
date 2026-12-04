@@ -19,6 +19,7 @@ description: Preview, validate, and export deterministic Image Editor projects a
 6. Choose the format deliberately:
    - PNG for lossless output and alpha.
    - JPEG for compact photographic delivery.
+   - PSD for native layers and supported editable masks, transforms, adjustments, and effects.
 7. For JPEG, specify a flattening background, resolved quality, and metadata policy. Never imply JPEG preserves transparency.
 8. Use workspace-relative output paths. Do not set `overwrite: true` unless the user explicitly authorizes replacement.
 9. Pass the current revision to the export. A successful export increments the revision and records checksum and provenance.
@@ -26,4 +27,5 @@ description: Preview, validate, and export deterministic Image Editor projects a
 
 Return preview and export paths, safe-zone bounds/status, reviewed critical content, formats,
 dimensions, checksums, JPEG background/quality/subsampling, metadata policy, warnings, and
-validation status.
+validation status. Return the workspace project path and export ID for PNG and PSD so the user
+can resume that checkpoint with `project_restore_export`.

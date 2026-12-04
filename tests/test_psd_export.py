@@ -34,6 +34,7 @@ class StubPsdExporter:
         *,
         include_safe_zone_guides: bool = True,
         safe_zone_margin_pixels: int | None = None,
+        merged_preview: Path | None = None,
     ) -> PsdExportResult:
         self.layers = layers
         output.write_bytes(b"PSD test export")
@@ -51,6 +52,7 @@ class FailingPsdExporter:
         *,
         include_safe_zone_guides: bool = True,
         safe_zone_margin_pixels: int | None = None,
+        merged_preview: Path | None = None,
     ) -> PsdExportResult:
         output.write_bytes(b"partial PSD")
         raise EditorError("EXPORT_FAILED", "portable test failure", False)

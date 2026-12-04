@@ -10,25 +10,34 @@ from typing import Any, cast
 
 from PIL import Image, ImageChops, ImageColor
 from psd_tools import PSDImage
-from psd_tools.constants import Resource, Tag
+from psd_tools.constants import BlendMode, Resource, Tag
 from psd_tools.psd.descriptor import String
 from psd_tools.psd.image_resources import GridGuidesInfo, ImageResource
 from psd_tools.psd.tagged_blocks import MetadataSetting
+from pydantic import TypeAdapter
 
-from .errors import EditorError
+from .errors import EditorError, unsupported
+from .layer_edits import LayerGeometry, composite_shadow, edit_source_pixels, mask_pixels
 from .models import (
+    DropShadowEdit,
+    LayerAdjustment,
+    LayerMaskOptions,
     RichTextLayerOptions,
     RichTextRun,
     TextAssetContent,
     TextGradient,
     VectorAssetContent,
 )
+from .psd_edits import add_adjustment, attach_drop_shadow, attach_source_mask
+from .psd_export import PSD_MAX_DIMENSION
 from .psd_smart_object import attach_embedded_document
 from .psd_text import _engine_data, attach_gradient_overlay, attach_text, requires_text_spans
 from .psd_vector import _block, attach_vector, attach_vector_metadata
 from .text_renderer import RichTextRenderer, _linear_gradient
 
 PSD_MAX_BYTES = 2 * 1024**3 - 1
+MASK_OPTIONS: TypeAdapter[LayerMaskOptions] = TypeAdapter(LayerMaskOptions)
+ADJUSTMENTS: TypeAdapter[list[LayerAdjustment]] = TypeAdapter(list[LayerAdjustment])
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +56,9 @@ class _ExpectedLayer:
     point_origin: tuple[float, float] | None = None
     preview_image: Image.Image | None = None
     embedded_kinds: tuple[str, ...] | None = None
+    embedded_size: tuple[int, int] | None = None
+    viewport_mask: Image.Image | None = None
+    shadow: DropShadowEdit | None = None
 
 
 def main() -> int:
@@ -115,6 +127,8 @@ def _write_and_validate(payload: dict[str, Any]) -> None:
         embedded = None
         embedded_transform = None
         embedded_kinds = None
+        embedded_size = None
+        viewport_mask = None
         point_origin = (
             tuple(source["point_origin"]) if source.get("point_origin") is not None else None
         )
@@ -124,7 +138,21 @@ def _write_and_validate(payload: dict[str, Any]) -> None:
                 preview_image = opened_preview.convert("RGBA")
             if preview_image.size != image.size:
                 raise ValueError("Layer preview dimensions do not match the cache")
-        if content is not None:
+        editable = source.get("editable_source")
+        if editable is not None:
+            embedded, embedded_size, embedded_kinds = _edited_document(editable, output.parent)
+            raw_geometry = editable["geometry"]
+            geometry = LayerGeometry(
+                size=tuple(raw_geometry["size"]),
+                corners=tuple(map(tuple, raw_geometry["corners"])),
+                crops=tuple(tuple(map(tuple, polygon)) for polygon in raw_geometry["crops"]),
+            )
+            embedded_transform = tuple(
+                coordinate for px, py in geometry.corners for coordinate in (x + px, y + py)
+            )
+            attach_embedded_document(document, layer, embedded, *embedded_size, embedded_transform)
+            viewport_mask = geometry.viewport_mask()
+        elif content is not None:
             if not requires_text_spans(content):
                 attach_text(layer, content, point_origin)
                 if source.get("text_gradient"):
@@ -138,6 +166,7 @@ def _write_and_validate(payload: dict[str, Any]) -> None:
                     content, source.get("text_atlas_source"), path, output.parent
                 )
                 embedded_kinds = ("type",) * count
+                embedded_size = (content.width, content.height)
                 left, top = x + content.offset_x, y + content.offset_y
                 right, bottom = (
                     left + content.width * content.scale_x,
@@ -153,7 +182,7 @@ def _write_and_validate(payload: dict[str, Any]) -> None:
                     [MetadataSetting(key=b"cust", copy_on_sheet=True, data=metadata)],
                 )
                 if _is_cropped(content, image.size):
-                    layer.create_mask(Image.new("L", image.size, 255))
+                    viewport_mask = Image.new("L", image.size, 255)
         if vector is not None:
             if source.get("text_content"):
                 raise ValueError("A layer cannot have both text and vector identities")
@@ -164,6 +193,7 @@ def _write_and_validate(payload: dict[str, Any]) -> None:
                     vector, source.get("vector_source"), name, output.parent
                 )
                 embedded_kinds = ("shape",) * len(vector.options.painted_parts(name))
+                embedded_size = (vector.options.width, vector.options.height)
                 left, top = x + vector.offset_x, y + vector.offset_y
                 right = left + vector.options.width * vector.scale_x
                 bottom = top + vector.options.height * vector.scale_y
@@ -178,9 +208,15 @@ def _write_and_validate(payload: dict[str, Any]) -> None:
                 )
                 attach_vector_metadata(layer, vector)
                 if _is_cropped(vector, image.size):
-                    layer.create_mask(Image.new("L", image.size, 255))
+                    viewport_mask = Image.new("L", image.size, 255)
             else:
                 attach_vector(layer, vector, width, height)
+        if viewport_mask is not None:
+            layer.create_mask(viewport_mask)
+        shadow = None
+        if source.get("shadow") is not None:
+            shadow = DropShadowEdit.model_validate(source["shadow"])
+            attach_drop_shadow(layer, shadow)
         tags = (
             {
                 key: layer.tagged_blocks[key].data.tobytes()
@@ -195,7 +231,7 @@ def _write_and_validate(payload: dict[str, Any]) -> None:
                 )
                 if key in layer.tagged_blocks
             }
-            if vector is not None or content is not None
+            if vector is not None or content is not None or source.get("shadow") is not None
             else None
         )
         expected.append(
@@ -214,6 +250,9 @@ def _write_and_validate(payload: dict[str, Any]) -> None:
                 point_origin,
                 preview_image,
                 embedded_kinds,
+                embedded_size,
+                viewport_mask,
+                shadow,
             )
         )
 
@@ -221,8 +260,20 @@ def _write_and_validate(payload: dict[str, Any]) -> None:
     _set_guides(document, guides)
     # Preserve the exact project preview without psd-tools' optional vector compositor.
     # That compositor can reapply the vector mask to cached, already-antialiased pixels.
-    preview = _composite_preview(width, height, expected)
-    encoded_preview = Image.new("RGBA", (width, height), "white")
+    if payload.get("merged_preview") is None:
+        preview = _composite_preview(width, height, expected)
+    else:
+        with Image.open(payload["merged_preview"]) as merged:
+            if merged.size != (width, height):
+                raise ValueError("The project preview has the wrong PSD canvas dimensions")
+            preview = merged.convert("RGBA")
+    _save_preview(document, preview, output)
+    _validate(output, width, height, expected)
+    _validate_guides(output, guides)
+
+
+def _save_preview(document: PSDImage, preview: Image.Image, output: Path) -> None:
+    encoded_preview = Image.new("RGBA", preview.size, "white")
     encoded_preview.alpha_composite(preview)
     encoded_preview.putalpha(preview.getchannel("A"))
     document._update_record()
@@ -237,14 +288,104 @@ def _write_and_validate(payload: dict[str, Any]) -> None:
     document.save(output)
     if output.stat().st_size > PSD_MAX_BYTES:
         raise ValueError("PSD exceeds file-size limit")
-    _validate(output, width, height, expected)
-    _validate_guides(output, guides)
     reopened = PSDImage.open(output)
     # Compare stored channels: unmatting 8-bit RGB can introduce unavoidable rounding at low alpha.
     for index, channel in enumerate(encoded_preview.split()):
         actual_channel = reopened.topil(channel=index)
         if actual_channel is None or actual_channel.tobytes() != channel.tobytes():
             raise ValueError("PSD merged preview did not round-trip")
+
+
+def _edited_document(
+    source: dict[str, Any], staging: Path
+) -> tuple[bytes, tuple[int, int], tuple[str, ...]]:
+    original = Path(source["source"])
+    with Image.open(original) as opened:
+        size = opened.size
+        if max(size) > PSD_MAX_DIMENSION:
+            raise unsupported("The editable source exceeds the PSD canvas dimension limit.")
+        pixels = opened.convert("RGBA")
+    with tempfile.TemporaryDirectory(prefix="editable-", dir=staging) as temporary:
+        output = Path(temporary) / "source.psd"
+        document = PSDImage.new(mode="RGBA", size=size, depth=8)
+        if source.get("text_content") or source.get("vector_content"):
+            _write_and_validate(
+                {
+                    "output": str(output),
+                    "width": size[0],
+                    "height": size[1],
+                    "canvas_background": "transparent",
+                    "layers": [
+                        {
+                            "source": str(original),
+                            "name": "Source",
+                            "x": 0,
+                            "y": 0,
+                            "opacity": 1.0,
+                            "visible": True,
+                            "text_content": source.get("text_content"),
+                            "text_atlas_source": source.get("text_atlas_source"),
+                            "vector_content": source.get("vector_content"),
+                            "vector_source": str(original),
+                        }
+                    ],
+                }
+            )
+            document = PSDImage.open(output)
+        else:
+            document.create_pixel_layer(pixels, name="Source", top=0, left=0)
+        base = document[0]
+        mask = MASK_OPTIONS.validate_python(source["mask"]) if source.get("mask") else None
+        mask_source = Path(source["selection_source"]) if source.get("selection_source") else None
+        expected_mask = None
+        if mask is not None:
+            if base.has_mask():
+                base = document.create_group([base], name="Masked source")
+                base.blend_mode = BlendMode.NORMAL
+            expected_mask = mask_pixels(mask, size, mask_source)
+            attach_source_mask(base, mask, expected_mask)
+        adjustments = ADJUSTMENTS.validate_python(source["adjustments"])
+        adjustment_tags = [add_adjustment(document, settings) for settings in adjustments]
+        tag_bytes = [
+            layer.tagged_blocks[tag].data.tobytes()
+            for layer, tag in zip(list(document)[1:], adjustment_tags, strict=True)
+        ]
+        expected_kinds = tuple(layer.kind for layer in document)
+        _save_preview(document, edit_source_pixels(pixels, mask, mask_source, adjustments), output)
+        reopened = PSDImage.open(output)
+        if reopened.size != size or tuple(layer.kind for layer in reopened) != expected_kinds:
+            raise ValueError("Editable source layer kinds did not round-trip")
+        if mask is not None and expected_mask is not None:
+            mask_record = reopened[0]._record.mask_data
+            read_mask = reopened[0].mask
+            mask_image = read_mask.topil() if read_mask is not None else None
+            if (
+                mask_image is None
+                or mask_record is None
+                or mask_record.flags.mask_disabled == mask.enabled
+                or (
+                    mask.feather
+                    and (
+                        mask_record.parameters is None
+                        or mask_record.parameters.user_mask_feather != mask.feather
+                    )
+                )
+                or mask_image.tobytes() != expected_mask.tobytes()
+            ):
+                raise ValueError("Editable source mask did not round-trip")
+        for layer, settings, tag, data in zip(
+            list(reopened)[1:], adjustments, adjustment_tags, tag_bytes, strict=True
+        ):
+            if (
+                not layer.clipping
+                or layer.visible != settings.enabled
+                or (
+                    tag not in layer.tagged_blocks
+                    or layer.tagged_blocks[tag].data.tobytes() != data
+                )
+            ):
+                raise ValueError("Editable adjustment settings did not round-trip")
+        return output.read_bytes(), size, expected_kinds
 
 
 def _is_cropped(content: TextAssetContent | VectorAssetContent, size: tuple[int, int]) -> bool:
@@ -267,13 +408,17 @@ def _composite_preview(width: int, height: int, layers: list[_ExpectedLayer]) ->
         if not layer.visible or layer.opacity == 0:
             continue
         image = (layer.preview_image if layer.preview_image is not None else layer.image).copy()
+        x, y = layer.x, layer.y
+        if layer.shadow is not None and layer.shadow.enabled and layer.shadow.opacity:
+            image, dx, dy = composite_shadow(image, layer.shadow)
+            x, y = x + dx, y + dy
         if layer.opacity != 255:
             image.putalpha(
                 image.getchannel("A").point(
                     lambda value, opacity=layer.opacity: round(value * opacity / 255)
                 )
             )
-        preview.alpha_composite(image, (layer.x, layer.y))
+        preview.alpha_composite(image, (x, y))
     return preview
 
 
@@ -489,29 +634,15 @@ def _validate(output: Path, width: int, height: int, expected: list[_ExpectedLay
             ):
                 raise ValueError("PSD editable source or transform did not round-trip")
             child = PSDImage.open(io.BytesIO(embedded.data))
-            if expected_layer.text_content is not None:
-                original_size = (
-                    expected_layer.text_content.width,
-                    expected_layer.text_content.height,
-                )
-            elif expected_layer.vector_content is not None:
-                original_size = (
-                    expected_layer.vector_content.options.width,
-                    expected_layer.vector_content.options.height,
-                )
-            else:
-                raise ValueError("Missing embedded source identity")
             if (
-                child.size != original_size
+                child.size != expected_layer.embedded_size
                 or tuple(item.kind for item in child) != expected_layer.embedded_kinds
             ):
                 raise ValueError("Embedded source viewport or editable layer kinds changed")
             mask = actual_layer.mask
             mask_pixels = mask.topil() if mask is not None else None
-            transform_content = expected_layer.text_content or expected_layer.vector_content
-            assert transform_content is not None
-            requires_mask = _is_cropped(transform_content, expected_layer.image.size)
-            if requires_mask and (
+            viewport = expected_layer.viewport_mask
+            if viewport is not None and (
                 mask is None
                 or mask.background_color != 0
                 or mask.bbox
@@ -522,10 +653,10 @@ def _validate(output: Path, width: int, height: int, expected: list[_ExpectedLay
                     expected_layer.y + expected_layer.image.height,
                 )
                 or mask_pixels is None
-                or mask_pixels.getextrema() != (255, 255)
+                or mask_pixels.tobytes() != viewport.tobytes()
             ):
                 raise ValueError("Embedded source viewport mask did not round-trip")
-            if not requires_mask and mask is not None:
+            if viewport is None and mask is not None:
                 raise ValueError("Uncropped embedded source has an unexpected viewport mask")
         elif content is not None:
             from psd_tools.api.layers import TypeLayer

@@ -12,8 +12,19 @@ from PIL import Image, ImageChops, ImageDraw
 from psd_tools import PSDImage
 from psd_tools.constants import Tag
 
-from image_editor_plugin.models import RichTextLayerOptions, VectorAssetContent, VectorLayerOptions
-from image_editor_plugin.psd_export import PsdExporter, PsdLayerSource
+from image_editor_plugin.layer_edits import edit_source_pixels, resolve_geometry
+from image_editor_plugin.models import (
+    CropEdit,
+    DropShadowEdit,
+    HueSaturationEdit,
+    LevelsEdit,
+    RichTextLayerOptions,
+    SelectionBounds,
+    ShapeLayerMask,
+    VectorAssetContent,
+    VectorLayerOptions,
+)
+from image_editor_plugin.psd_export import PsdEditSource, PsdExporter, PsdLayerSource
 from image_editor_plugin.text_renderer import RichTextRenderer
 
 RUN_NATIVE_PHOTOSHOP_TEST = "IMAGE_EDITOR_RUN_NATIVE_PHOTOSHOP_TEST"
@@ -172,6 +183,16 @@ def test_photoshop_edits_type_and_vector_identity_and_keeps_guides(tmp_path: Pat
     edited = tmp_path / "edited.psd"
     before_png = tmp_path / "before.png"
     after_png = tmp_path / "edited.png"
+    photo_source = tmp_path / "photo.png"
+    photo_crop = tmp_path / "photo-crop.png"
+    photo = Image.new("RGBA", (70, 50), "#AA2E32")
+    ImageDraw.Draw(photo).rectangle((10, 5, 27, 40), fill="#148EAE")
+    photo.save(photo_source)
+    mask = ShapeLayerMask(kind="ellipse", bounds=SelectionBounds(x=5, y=4, width=54, height=41))
+    levels = LevelsEdit(gamma=0.75)
+    hue = HueSaturationEdit(hue=40)
+    crop = CropEdit(x=8, y=5, width=52, height=40)
+    edit_source_pixels(photo, mask, None, [levels, hue]).crop((8, 5, 60, 45)).save(photo_crop)
     PsdExporter("portable").export(
         output,
         320,
@@ -211,6 +232,25 @@ def test_photoshop_edits_type_and_vector_identity_and_keeps_guides(tmp_path: Pat
                 True,
                 gradient_text.content.model_dump(mode="json"),
             ),
+            PsdLayerSource(
+                photo_crop,
+                "Editable photo",
+                252,
+                132,
+                1,
+                True,
+                editable_source=PsdEditSource(
+                    str(photo_source),
+                    resolve_geometry((70, 50), [crop]),
+                    mask.model_dump(mode="json"),
+                    None,
+                    [levels.model_dump(mode="json"), hue.model_dump(mode="json")],
+                    None,
+                    None,
+                    None,
+                ),
+                shadow=DropShadowEdit(distance=5).model_dump(mode="json"),
+            ),
         ],
     )
     javascript = f"""
@@ -242,6 +282,46 @@ if(gradientDocument.activeLayer.kind!==LayerKind.TEXT)
 gradientDocument.activeLayer.textItem.contents='After';
 gradientDocument.save();
 gradientDocument.close(SaveOptions.DONOTSAVECHANGES);
+var photo=d.artLayers.getByName('Editable photo');
+if(photo.kind!==LayerKind.SMARTOBJECT) throw new Error('Lost editable raster source');
+d.activeLayer=photo;
+function s(name) {{return stringIDToTypeID(name);}}
+function disableMask() {{
+    var ref=new ActionReference();
+    ref.putEnumerated(s('layer'),s('ordinal'),s('targetEnum'));
+    var current=executeActionGet(ref);
+    if(!current.getBoolean(s('userMaskEnabled'))) throw new Error('Missing editable mask');
+    var request=new ActionDescriptor();
+    request.putReference(s('null'),ref);
+    var settings=new ActionDescriptor();
+    settings.putBoolean(s('userMaskEnabled'),false);
+    request.putObject(s('to'),s('layer'),settings);
+    executeAction(s('set'),request,DialogModes.NO);
+}}
+disableMask();
+var effectsRef=new ActionReference();
+effectsRef.putProperty(s('property'),s('layerEffects'));
+effectsRef.putEnumerated(s('layer'),s('ordinal'),s('targetEnum'));
+var effects=executeActionGet(effectsRef).getObjectValue(s('layerEffects'));
+var shadow=effects.getObjectValue(s('dropShadow'));
+shadow.putUnitDouble(s('distance'),s('pixelsUnit'),11);
+effects.putObject(s('dropShadow'),s('dropShadow'),shadow);
+var effectsChange=new ActionDescriptor();
+effectsChange.putReference(s('null'),effectsRef);
+effectsChange.putObject(s('to'),s('layerEffects'),effects);
+executeAction(s('set'),effectsChange,DialogModes.NO);
+executeAction(s('placedLayerEditContents'),undefined,DialogModes.NO);
+var photoDocument=app.activeDocument;
+var levels=photoDocument.artLayers.getByName('Levels');
+var hue=photoDocument.artLayers.getByName('Hue/Saturation');
+if(levels.kind!==LayerKind.LEVELS || hue.kind!==LayerKind.HUESATURATION)
+    throw new Error('Lost native photo adjustment layers');
+levels.visible=false;
+hue.visible=false;
+photoDocument.activeLayer=photoDocument.artLayers.getByName('Source');
+disableMask();
+photoDocument.save();
+photoDocument.close(SaveOptions.DONOTSAVECHANGES);
 d.saveAs(new File({json.dumps(edited.as_posix())}),
     new PhotoshopSaveOptions(),true,Extension.LOWERCASE);
 d.saveAs(new File({json.dumps(after_png.as_posix())}),
@@ -294,6 +374,12 @@ d.saveAs(new File({json.dumps(after_png.as_posix())}),
     gradient_source = PSDImage.open(io.BytesIO(gradient.smart_object.data))
     assert gradient_source[0].kind == "type" and gradient_source[0].text.rstrip("\r") == "After"
     assert Tag.OBJECT_BASED_EFFECTS_LAYER_INFO in gradient_source[0].tagged_blocks
+    photo = next(layer for layer in actual if layer.name == "Editable photo")
+    assert photo.mask.disabled
+    assert next(photo.effects.find("DropShadow")).distance == 11
+    photo_source = PSDImage.open(io.BytesIO(photo.smart_object.data))
+    assert photo_source[0].mask.disabled
+    assert [layer.visible for layer in photo_source[1:]] == [False, False]
     with Image.open(after_png) as image, Image.open(before_png) as before:
         assert image.getbbox() is not None
         assert image.crop((20, 20, 160, 80)).convert("RGB").getextrema() != ((255, 255),) * 3

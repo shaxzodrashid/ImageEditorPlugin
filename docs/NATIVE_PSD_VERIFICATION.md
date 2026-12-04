@@ -47,6 +47,8 @@ The gates create synthetic fixtures and check:
 - Vector shape identity and native geometry resizing.
 - An unevenly scaled editable vector source, preserving its 4-pixel stroke and outer transform.
 - Gradient Type identity and retained layer effects after changing the characters.
+- An editable raster Smart Object, its crop and source masks, clipped Levels and Hue/Saturation,
+  and changing the Drop Shadow in Photoshop before saving and reopening the PSD.
 - Safe-zone guide count, native PSD save, and before/after PNG rendering.
 
 Artifacts remain in `.pytest-native/` for visual inspection. The gate verifies representative

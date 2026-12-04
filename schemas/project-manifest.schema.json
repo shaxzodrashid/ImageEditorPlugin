@@ -234,6 +234,15 @@
       "title": "AIProviderId",
       "type": "string"
     },
+    "AspectPolicy": {
+      "enum": [
+        "exact",
+        "fit",
+        "fill"
+      ],
+      "title": "AspectPolicy",
+      "type": "string"
+    },
     "AssetKind": {
       "enum": [
         "imported",
@@ -458,6 +467,161 @@
       "title": "Canvas",
       "type": "object"
     },
+    "CropEdit": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "crop",
+          "default": "crop",
+          "title": "Kind",
+          "type": "string"
+        },
+        "x": {
+          "minimum": 0,
+          "title": "X",
+          "type": "integer"
+        },
+        "y": {
+          "minimum": 0,
+          "title": "Y",
+          "type": "integer"
+        },
+        "width": {
+          "maximum": 32768,
+          "minimum": 1,
+          "title": "Width",
+          "type": "integer"
+        },
+        "height": {
+          "maximum": 32768,
+          "minimum": 1,
+          "title": "Height",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "x",
+        "y",
+        "width",
+        "height"
+      ],
+      "title": "CropEdit",
+      "type": "object"
+    },
+    "DocumentSnapshot": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "canvas": {
+          "$ref": "#/$defs/Canvas"
+        },
+        "layers": {
+          "items": {
+            "$ref": "#/$defs/LayerRecord"
+          },
+          "maxItems": 256,
+          "title": "Layers",
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "canvas",
+        "layers"
+      ],
+      "title": "DocumentSnapshot",
+      "type": "object"
+    },
+    "DropShadowEdit": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "color": {
+          "default": "#000000",
+          "pattern": "^#[0-9a-fA-F]{6}$",
+          "title": "Color",
+          "type": "string"
+        },
+        "opacity": {
+          "default": 50,
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Opacity",
+          "type": "integer"
+        },
+        "angle": {
+          "default": 135,
+          "maximum": 180,
+          "minimum": -180,
+          "title": "Angle",
+          "type": "integer"
+        },
+        "distance": {
+          "default": 5,
+          "maximum": 250,
+          "minimum": 0,
+          "title": "Distance",
+          "type": "integer"
+        },
+        "size": {
+          "default": 5,
+          "maximum": 250,
+          "minimum": 0,
+          "title": "Size",
+          "type": "integer"
+        },
+        "spread": {
+          "default": 0,
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Spread",
+          "type": "integer"
+        }
+      },
+      "title": "DropShadowEdit",
+      "type": "object"
+    },
+    "EditHistory": {
+      "additionalProperties": false,
+      "properties": {
+        "snapshots": {
+          "additionalProperties": {
+            "$ref": "#/$defs/DocumentSnapshot"
+          },
+          "title": "Snapshots",
+          "type": "object"
+        },
+        "timeline": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Timeline",
+          "type": "array"
+        },
+        "cursor": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Cursor",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "snapshots",
+        "timeline"
+      ],
+      "title": "EditHistory",
+      "type": "object"
+    },
     "ExecutionPolicy": {
       "enum": [
         "auto",
@@ -504,6 +668,32 @@
           "format": "date-time",
           "title": "Created At",
           "type": "string"
+        },
+        "source_revision": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Source Revision"
+        },
+        "snapshot_id": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Snapshot Id"
         }
       },
       "required": [
@@ -519,6 +709,45 @@
       "title": "ExportRecord",
       "type": "object"
     },
+    "HueSaturationEdit": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "hue_saturation",
+          "default": "hue_saturation",
+          "title": "Kind",
+          "type": "string"
+        },
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "hue": {
+          "default": 0,
+          "maximum": 180,
+          "minimum": -180,
+          "title": "Hue",
+          "type": "integer"
+        },
+        "saturation": {
+          "default": 0,
+          "maximum": 100,
+          "minimum": -100,
+          "title": "Saturation",
+          "type": "integer"
+        },
+        "lightness": {
+          "default": 0,
+          "maximum": 100,
+          "minimum": -100,
+          "title": "Lightness",
+          "type": "integer"
+        }
+      },
+      "title": "HueSaturationEdit",
+      "type": "object"
+    },
     "ImageFormat": {
       "enum": [
         "PNG",
@@ -527,6 +756,106 @@
       ],
       "title": "ImageFormat",
       "type": "string"
+    },
+    "LayerEdits": {
+      "additionalProperties": false,
+      "properties": {
+        "source_asset_id": {
+          "pattern": "^ast_[0-9a-f-]{36}$",
+          "title": "Source Asset Id",
+          "type": "string"
+        },
+        "transforms": {
+          "items": {
+            "discriminator": {
+              "mapping": {
+                "crop": "#/$defs/CropEdit",
+                "resize": "#/$defs/ResizeEdit",
+                "rotate": "#/$defs/RotateEdit"
+              },
+              "propertyName": "kind"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/CropEdit"
+              },
+              {
+                "$ref": "#/$defs/ResizeEdit"
+              },
+              {
+                "$ref": "#/$defs/RotateEdit"
+              }
+            ]
+          },
+          "title": "Transforms",
+          "type": "array"
+        },
+        "mask": {
+          "anyOf": [
+            {
+              "discriminator": {
+                "mapping": {
+                  "ellipse": "#/$defs/ShapeLayerMask",
+                  "rectangle": "#/$defs/ShapeLayerMask",
+                  "selection": "#/$defs/SelectionLayerMask"
+                },
+                "propertyName": "kind"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/SelectionLayerMask"
+                },
+                {
+                  "$ref": "#/$defs/ShapeLayerMask"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Mask"
+        },
+        "adjustments": {
+          "items": {
+            "discriminator": {
+              "mapping": {
+                "hue_saturation": "#/$defs/HueSaturationEdit",
+                "levels": "#/$defs/LevelsEdit"
+              },
+              "propertyName": "kind"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/LevelsEdit"
+              },
+              {
+                "$ref": "#/$defs/HueSaturationEdit"
+              }
+            ]
+          },
+          "maxItems": 16,
+          "title": "Adjustments",
+          "type": "array"
+        },
+        "shadow": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DropShadowEdit"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "source_asset_id"
+      ],
+      "title": "LayerEdits",
+      "type": "object"
     },
     "LayerRecord": {
       "additionalProperties": false,
@@ -571,6 +900,17 @@
         "blend_mode": {
           "$ref": "#/$defs/BlendMode",
           "default": "normal"
+        },
+        "edits": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LayerEdits"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -579,6 +919,60 @@
         "asset_id"
       ],
       "title": "LayerRecord",
+      "type": "object"
+    },
+    "LevelsEdit": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "levels",
+          "default": "levels",
+          "title": "Kind",
+          "type": "string"
+        },
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "input_black": {
+          "default": 0,
+          "maximum": 253,
+          "minimum": 0,
+          "title": "Input Black",
+          "type": "integer"
+        },
+        "input_white": {
+          "default": 255,
+          "maximum": 255,
+          "minimum": 2,
+          "title": "Input White",
+          "type": "integer"
+        },
+        "gamma": {
+          "default": 1,
+          "maximum": 9.99,
+          "minimum": 0.1,
+          "multipleOf": 0.01,
+          "title": "Gamma",
+          "type": "number"
+        },
+        "output_black": {
+          "default": 0,
+          "maximum": 255,
+          "minimum": 0,
+          "title": "Output Black",
+          "type": "integer"
+        },
+        "output_white": {
+          "default": 255,
+          "maximum": 255,
+          "minimum": 0,
+          "title": "Output White",
+          "type": "integer"
+        }
+      },
+      "title": "LevelsEdit",
       "type": "object"
     },
     "OperationRecord": {
@@ -658,6 +1052,54 @@
       ],
       "title": "OperationRecord",
       "type": "object"
+    },
+    "ResizeEdit": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "resize",
+          "default": "resize",
+          "title": "Kind",
+          "type": "string"
+        },
+        "width": {
+          "maximum": 32768,
+          "minimum": 1,
+          "title": "Width",
+          "type": "integer"
+        },
+        "height": {
+          "maximum": 32768,
+          "minimum": 1,
+          "title": "Height",
+          "type": "integer"
+        },
+        "filter": {
+          "$ref": "#/$defs/ResizeFilter",
+          "default": "lanczos"
+        },
+        "aspect_policy": {
+          "$ref": "#/$defs/AspectPolicy",
+          "default": "exact"
+        }
+      },
+      "required": [
+        "width",
+        "height"
+      ],
+      "title": "ResizeEdit",
+      "type": "object"
+    },
+    "ResizeFilter": {
+      "enum": [
+        "point",
+        "box",
+        "triangle",
+        "mitchell",
+        "lanczos"
+      ],
+      "title": "ResizeFilter",
+      "type": "string"
     },
     "ResolvedTextFont": {
       "additionalProperties": false,
@@ -842,6 +1284,29 @@
       "title": "RichTextStyle",
       "type": "object"
     },
+    "RotateEdit": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "rotate",
+          "default": "rotate",
+          "title": "Kind",
+          "type": "string"
+        },
+        "degrees": {
+          "description": "Clockwise about the layer center.",
+          "maximum": 180,
+          "minimum": -180,
+          "title": "Degrees",
+          "type": "number"
+        }
+      },
+      "required": [
+        "degrees"
+      ],
+      "title": "RotateEdit",
+      "type": "object"
+    },
     "SelectionBounds": {
       "additionalProperties": false,
       "properties": {
@@ -873,6 +1338,44 @@
         "height"
       ],
       "title": "SelectionBounds",
+      "type": "object"
+    },
+    "SelectionLayerMask": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "invert": {
+          "default": false,
+          "title": "Invert",
+          "type": "boolean"
+        },
+        "feather": {
+          "default": 0,
+          "maximum": 250,
+          "minimum": 0,
+          "title": "Feather",
+          "type": "number"
+        },
+        "kind": {
+          "const": "selection",
+          "default": "selection",
+          "title": "Kind",
+          "type": "string"
+        },
+        "selection_id": {
+          "pattern": "^sel_[0-9a-f-]{36}$",
+          "title": "Selection Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "selection_id"
+      ],
+      "title": "SelectionLayerMask",
       "type": "object"
     },
     "SelectionMethod": {
@@ -1019,6 +1522,45 @@
         "created_at"
       ],
       "title": "SelectionRecord",
+      "type": "object"
+    },
+    "ShapeLayerMask": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "invert": {
+          "default": false,
+          "title": "Invert",
+          "type": "boolean"
+        },
+        "feather": {
+          "default": 0,
+          "maximum": 250,
+          "minimum": 0,
+          "title": "Feather",
+          "type": "number"
+        },
+        "kind": {
+          "enum": [
+            "rectangle",
+            "ellipse"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "bounds": {
+          "$ref": "#/$defs/SelectionBounds"
+        }
+      },
+      "required": [
+        "kind",
+        "bounds"
+      ],
+      "title": "ShapeLayerMask",
       "type": "object"
     },
     "TextAlignment": {
@@ -1624,7 +2166,7 @@
   "additionalProperties": false,
   "properties": {
     "schema_version": {
-      "default": "1.7.0",
+      "default": "1.8.0",
       "title": "Schema Version",
       "type": "string"
     },
@@ -1707,6 +2249,17 @@
       },
       "title": "Ai Conversations",
       "type": "array"
+    },
+    "edit_history": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EditHistory"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     }
   },
   "required": [

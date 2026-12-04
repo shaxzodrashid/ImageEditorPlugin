@@ -16,13 +16,18 @@ All tools return one envelope with `ok`, `job_id: null`, identifiers, `outputs`,
 | `ai_continue_edit` | Continues from provider state or the latest generated asset |
 | `ai_decompose_layers` | Uses Qwen Image Layered to create semantic RGBA assets/layers |
 | `project_create` | Creates a revision-zero `.image-work` directory |
-| `project_inspect` | Returns the validated manifest |
+| `project_inspect` | Returns the validated manifest and current layer edit settings |
+| `project_update` | Changes the name or canvas background |
+| `project_undo` / `project_redo` | Moves through the project's edit history |
+| `project_restore_export` | Restores a PNG or PSD export's workspace snapshot as an edit |
 | `project_validate` | Checks manifest, asset paths, and checksums |
 | `asset_import` | Copies a PNG/JPEG into immutable content-addressed storage |
 | `image_inspect` | Returns recorded image metadata and provenance |
 | `object_select` | Creates a local immutable foreground selection and mask |
 | `background_remove` | Applies a new/existing selection and creates a transparent cutout |
 | `layer_add` | Adds a topmost pixel layer |
+| `layer_edit` | Revises content, settings, and position on the existing layer ID |
+| `layer_duplicate` / `layer_remove` | Duplicates immediately above the source or removes a layer through history |
 | `text_layer_create` | Creates rich text with an immutable PNG preview and retained text identity |
 | `vector_layer_create` | Creates an editable shape or named vector icon with an immutable PNG preview |
 | `transform_crop` | Crops one layer or document bounds |
@@ -39,6 +44,34 @@ with workspace paths and MCP resources.
 Every project tool requires `workspace_id` and workspace-relative `project_path`.
 Mutations require `expected_revision`; stale callers receive `CONFLICT`. Document resize
 requires `content_policy: scale_all | canvas_only`. JPEG requires an explicit background.
+
+## Edit an existing design
+
+Read `project_inspect` and select a layer ID. Its `layer_edits` entry gives the source asset ID,
+ordered transforms, optional mask, adjustments, and shadow. Look up the source asset in the
+manifest for full `text_content.options`, `vector_content.options`, or image provenance.
+
+Call `layer_edit` with `workspace_id`, `project_path`, `layer_id`, `expected_revision`, and
+`changes`. Supply only the fields you want to update. `index` is zero-based from the bottom.
+
+| Change | Input |
+|---|---|
+| Layer properties | `name`, `x`, `y`, `opacity`, `visible`, `index` |
+| Image, text, or vector content | `content` with `kind: image` and `asset_id`, `kind: text` and `text`, or `kind: vector` and `vector`. Text and vector accept their complete creation payloads. |
+| Geometry | `transforms` replaces the ordered list. Use `crop` with `x/y/width/height`, `resize` with `width/height/filter/aspect_policy`, or `rotate` with clockwise `degrees`. Rotation expands the viewport around its center. Supply `[]` to restore the original geometry. |
+| Mask | Supply `kind: selection` and a `selection_id` for the source asset, or `kind: rectangle` or `ellipse` with source-pixel `bounds`. Controls include `enabled`, `invert`, and `feather` in pixels. Pass `null` to remove the mask. |
+| Adjustments | `adjustments` replaces the ordered list. `levels` accepts `input_black`, `input_white`, `gamma`, `output_black`, and `output_white`. `hue_saturation` accepts `hue`, `saturation`, and `lightness`. Each accepts `enabled`. Supply `[]` to remove adjustments. |
+| Drop Shadow | `shadow` accepts `enabled`, `color`, `opacity`, `angle`, `distance`, `size`, and `spread`. Pass `null` to remove it. |
+
+Transforms are evaluated in order from the current untransformed source. A replacement can
+include new geometry and a new mask in the same call. Run the existing AI tools explicitly to
+generate another candidate, then assign that asset to the layer. For a local cutout, attach or
+replace its selection on the original source layer to adjust the mask.
+
+To resume from an export, register the original workspace and inspect the project for its latest
+revision. Pass that revision and the returned export `id` to `project_restore_export`. The PNG and
+PSD export results include `project_path` and `export.source_revision`. Undoing the restore returns
+to the previous edit. Fresh exports save a checkpoint without adding an undo step.
 
 `vector_layer_create` takes `workspace_id`, `project_path`, `name`, `vector`,
 `expected_revision`, and optional `x=0`, `y=0`, `opacity=1`. It returns the immutable preview

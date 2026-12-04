@@ -9,8 +9,13 @@ description: Edit PNG/JPEG assets deterministically or with conversational AI in
    only when the requested path needs them.
 2. Call `workspace_register` once for the narrowest root containing inputs and outputs.
 3. Create or inspect the `.image-work` project before modifying it.
+   Use `project_restore_export` with a recorded PNG or PSD export ID to resume its workspace
+   checkpoint. The restore is undoable.
 4. Import each source with `asset_import`, then use `image_inspect` to verify dimensions, alpha, and warnings.
 5. Use deterministic tools for exact work:
+   - Use `layer_edit` with the existing layer ID to revise text, vector settings, image assets,
+     stack order, geometry, masks, Levels, Hue/Saturation, or Drop Shadow. Inspect the current
+     layer edits before replacing a transform or adjustment list.
    - `transform_crop` with explicit integer bounds.
    - `transform_resize` with an explicit filter and aspect policy.
    - `transform_position` for top-left integer coordinates.

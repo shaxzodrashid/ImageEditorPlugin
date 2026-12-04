@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import os
 import shutil
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 from statistics import median
+from tempfile import TemporaryDirectory
 from time import perf_counter
-from typing import Any
+from typing import Any, Literal
 
 from filelock import FileLock, Timeout
 from PIL import Image
@@ -30,9 +30,16 @@ from .constants import (
     SCHEMA_VERSION,
 )
 from .engine import ImageInfo, ImageMagickEngine
-from .errors import EditorError, conflict, invalid, not_found, selection_failed
+from .errors import EditorError, conflict, invalid, not_found, selection_failed, unsupported
 from .files import atomic_write_json, sha256_file, sha256_json
 from .ids import IdProvider, TimeProvider, new_id, utc_now
+from .layer_edits import (
+    RESIZE_MODIFIERS,
+    edit_source_pixels,
+    render_shadow,
+    resolve_geometry,
+    shadow_placement,
+)
 from .layer_inspection import build_inspection, inspection_directory, publish_inspection
 from .models import (
     AIConversationRecord,
@@ -46,24 +53,36 @@ from .models import (
     AssetRole,
     Canvas,
     ContentPolicy,
+    CropEdit,
+    DocumentSnapshot,
+    EditHistory,
     ExecutionPolicy,
     ExportRecord,
     ImageFormat,
+    ImageLayerContent,
+    LayerEdits,
+    LayerPatch,
     LayerRecord,
+    LayerTransform,
     MetadataPolicy,
     OperationRecord,
     ProjectManifest,
+    ResizeEdit,
     ResizeFilter,
     RichTextLayerOptions,
+    RotateEdit,
     SelectionBounds,
+    SelectionLayerMask,
     SelectionMethod,
     SelectionRecord,
     TextAssetContent,
+    TextLayerContent,
     TransformTarget,
     VectorAssetContent,
+    VectorLayerContent,
     VectorLayerOptions,
 )
-from .psd_export import PsdExporter, PsdExportResult, PsdLayerSource
+from .psd_export import PsdEditSource, PsdExporter, PsdLayerSource
 from .safe_zone import resolve_safe_zone_margins
 from .security import WorkspaceRegistry, relative_to_root
 from .text_renderer import RENDERER_NAME, RENDERER_VERSION, RenderedText, RichTextRenderer
@@ -143,6 +162,7 @@ class ProjectService:
             updated_at=now,
             canvas=canvas,
         )
+        self._history(manifest)
         project_dir.mkdir(parents=True)
         try:
             for directory in (
@@ -164,6 +184,102 @@ class ProjectService:
     def inspect(self, workspace_id: str, project_path: str) -> ProjectManifest:
         project_dir = self._project_dir(workspace_id, project_path, must_exist=True)
         return self._load(project_dir)
+
+    def inspect_layer_edits(self, manifest: ProjectManifest) -> dict[str, LayerEdits]:
+        producers = self._legacy_edit_producers(manifest)
+        return {
+            layer.id: self._layer_edits(manifest, layer, producers) for layer in manifest.layers
+        }
+
+    def update_project(
+        self,
+        workspace_id: str,
+        project_path: str,
+        expected_revision: int,
+        name: str | None,
+        background: str | None,
+    ) -> tuple[ProjectManifest, OperationRecord]:
+        if name is None and background is None:
+            raise invalid("Supply a project name or canvas background.")
+        project_dir = self._project_dir(workspace_id, project_path, must_exist=True)
+        with self._lock(project_dir):
+            manifest = self._load(project_dir)
+            self._expect_revision(manifest, expected_revision)
+            if name is not None:
+                manifest.name = name
+            if background is not None:
+                manifest.canvas.background = _validate_color(background, True)
+            operation = self._operation(
+                "project_update",
+                [manifest.project_id],
+                [],
+                [],
+                {"name": name, "background": background},
+            )
+            manifest.operations.append(operation)
+            self._commit(project_dir, manifest)
+            return manifest, operation
+
+    def restore_document(
+        self,
+        workspace_id: str,
+        project_path: str,
+        expected_revision: int,
+        action: Literal["undo", "redo", "restore_export"],
+        export_id: str | None = None,
+    ) -> tuple[ProjectManifest, OperationRecord]:
+        project_dir = self._project_dir(workspace_id, project_path, must_exist=True)
+        with self._lock(project_dir):
+            manifest = self._load(project_dir)
+            self._expect_revision(manifest, expected_revision)
+            history = self._history(manifest)
+            if action == "restore_export":
+                record = next((item for item in manifest.exports if item.id == export_id), None)
+                if record is None:
+                    raise not_found("The export does not exist in this project.")
+                if record.snapshot_id is None:
+                    raise unsupported("This export predates edit snapshots. Re-export the design.")
+                key = record.snapshot_id
+            else:
+                cursor = history.cursor + (-1 if action == "undo" else 1)
+                if not 0 <= cursor < len(history.timeline):
+                    raise not_found(f"There is no project edit to {action}.")
+                key = history.timeline[cursor]
+                history.cursor = cursor
+            snapshot = history.snapshots[key].model_copy(deep=True)
+            if sha256_json(snapshot.model_dump(mode="json")) != key:
+                raise EditorError("PROJECT_INVALID", "The edit snapshot checksum does not match.")
+            asset_ids = {layer.asset_id for layer in snapshot.layers}
+            producers = self._legacy_edit_producers(manifest)
+            for layer in snapshot.layers:
+                edits = self._layer_edits(manifest, layer, producers)
+                asset_ids.add(edits.source_asset_id)
+                if isinstance(edits.mask, SelectionLayerMask):
+                    selection = self._find_selection(manifest, edits.mask.selection_id)
+                    asset_ids.add(selection.mask_asset_id)
+            for asset_id in tuple(asset_ids):
+                text = self._find_asset(manifest, asset_id).text_content
+                if text is not None and text.atlas_asset_id is not None:
+                    asset_ids.add(text.atlas_asset_id)
+            for asset_id in asset_ids:
+                asset = self._find_asset(manifest, asset_id)
+                if sha256_file(self._asset_path(project_dir, asset.path)) != asset.sha256:
+                    raise EditorError("PROJECT_INVALID", f"Snapshot asset {asset_id} is damaged.")
+            manifest.name, manifest.canvas, manifest.layers = (
+                snapshot.name,
+                snapshot.canvas,
+                snapshot.layers,
+            )
+            operation = self._operation(
+                f"project_{action}",
+                [manifest.project_id],
+                [],
+                [],
+                {"snapshot_id": key, "export_id": export_id},
+            )
+            manifest.operations.append(operation)
+            self._commit(project_dir, manifest)
+            return manifest, operation
 
     def validate(self, workspace_id: str, project_path: str) -> dict[str, Any]:
         project_dir = self._project_dir(workspace_id, project_path, must_exist=True)
@@ -213,50 +329,67 @@ class ProjectService:
             extension = ".png" if info.format.upper() == "PNG" else ".jpg"
             relative = f"assets/imported/{checksum}{extension}"
             destination = project_dir / relative
-            if not destination.exists():
-                stage = self._stage_path(project_dir, extension)
-                shutil.copyfile(source, stage)
-                os.replace(stage, destination)
-            asset = self._asset_record(
-                AssetKind.IMPORTED,
-                relative,
-                destination,
-                info,
-                source.name,
-                warnings=warning,
-            )
-            output_assets = [asset]
-            working_asset = asset
-            if info.depth != 8 or info.colorspace.casefold() != "srgb":
-                if len(manifest.assets) >= MAX_ASSETS - 1:
-                    raise invalid("Normalization would exceed the 1,024-asset limit.")
-                normalization_parameters = {
-                    "input_sha256": checksum,
-                    "color_space": "sRGB",
-                    "bit_depth": 8,
-                }
-                working_asset = self._derive(
-                    project_dir,
-                    manifest,
-                    asset,
-                    "normalize",
-                    normalization_parameters,
-                    self.engine.normalize,
+            new_paths: list[Path] = []
+            stage = self._stage_path(project_dir, extension)
+            normalized = self._stage_path(project_dir, ".png")
+            try:
+                if not destination.exists():
+                    shutil.copyfile(source, stage)
+                    if sha256_file(stage) != checksum:
+                        raise conflict("The input changed during import.")
+                    os.replace(stage, destination)
+                    new_paths.append(destination)
+                elif sha256_file(self._asset_path(project_dir, relative)) != checksum:
+                    raise EditorError("PROJECT_INVALID", "The existing imported asset is damaged.")
+                asset = self._asset_record(
+                    AssetKind.IMPORTED,
+                    relative,
+                    destination,
+                    info,
+                    source.name,
+                    warnings=warning,
                 )
-                output_assets.append(working_asset)
-                warning.append("A normalized 8-bit sRGB working derivative was created.")
-            operation = self._operation(
-                "asset_import",
-                [],
-                [],
-                [item.id for item in output_assets],
-                {"source_sha256": checksum, "source_name": source.name},
-                warning,
-            )
-            manifest.assets.extend(output_assets)
-            manifest.operations.append(operation)
-            self._commit(project_dir, manifest)
-            return manifest, working_asset, operation, warning
+                manifest.assets.append(asset)
+                working_asset = asset
+                if info.depth != 8 or info.colorspace.casefold() != "srgb":
+                    self.engine.normalize(destination, normalized)
+                    working_asset = self._store_rendered_asset(
+                        project_dir,
+                        manifest,
+                        normalized,
+                        new_paths,
+                        self.engine.inspect(normalized),
+                        None,
+                        sha256_json(
+                            {
+                                "input_sha256": checksum,
+                                "operation": "normalize",
+                                "engine": "ImageMagick",
+                                "engine_version": self.engine.version,
+                            }
+                        ),
+                    )
+                    warning.append("A normalized 8-bit sRGB working derivative was created.")
+                output_ids = [asset.id]
+                if working_asset.id != asset.id:
+                    output_ids.append(working_asset.id)
+                operation = self._operation(
+                    "asset_import",
+                    [],
+                    [],
+                    output_ids,
+                    {"source_sha256": checksum, "source_name": source.name},
+                    warning,
+                )
+                manifest.operations.append(operation)
+                self._commit(project_dir, manifest)
+                return manifest, working_asset, operation, warning
+            except Exception:
+                _remove_files(new_paths)
+                raise
+            finally:
+                stage.unlink(missing_ok=True)
+                normalized.unlink(missing_ok=True)
 
     def image_inspect(
         self, workspace_id: str, project_path: str, asset_id: str
@@ -524,63 +657,9 @@ class ProjectService:
             self._expect_revision(manifest, expected_revision)
             if len(manifest.layers) >= MAX_LAYERS:
                 raise invalid("The project has reached its 256-layer limit.")
-            text_parameters = text.model_dump(mode="json")
-            operation_hash = sha256_json(
-                {
-                    "operation": "text_layer_create",
-                    "parameters": text_parameters,
-                    "renderer": RENDERER_NAME,
-                    "renderer_version": RENDERER_VERSION,
-                }
-            )
-            stage = self._stage_path(project_dir, ".png")
-            destination: Path | None = None
-            atlas_created: Path | None = None
-            created_destination = False
+            new_paths: list[Path] = []
             try:
-                rendered = self.text_renderer.render(text, stage)
-                content, atlas_created = self._store_text_atlas(
-                    project_dir, manifest, rendered, name
-                )
-                checksum = sha256_file(stage)
-                asset = next(
-                    (
-                        item
-                        for item in manifest.assets
-                        if item.sha256 == checksum and item.text_content == content
-                    ),
-                    None,
-                )
-                if asset is None:
-                    if len(manifest.assets) >= MAX_ASSETS:
-                        raise invalid("The project has reached its 1,024-asset limit.")
-                    relative = f"assets/derived/{checksum}.png"
-                    destination = project_dir / relative
-                    if not destination.exists():
-                        os.replace(stage, destination)
-                        created_destination = True
-                    info = ImageInfo(
-                        format="PNG",
-                        width=rendered.width,
-                        height=rendered.height,
-                        channels="srgba",
-                        colorspace="sRGB",
-                        profiles="",
-                        depth=8,
-                    )
-                    asset = self._asset_record(
-                        AssetKind.DERIVED,
-                        relative,
-                        destination,
-                        info,
-                        f"{name}.png",
-                        operation_hash,
-                        warnings=[
-                            "Text asset is rendered in sRGB without an embedded ICC profile."
-                        ],
-                    )
-                    asset.text_content = content
-                    manifest.assets.append(asset)
+                asset = self._store_text_asset(project_dir, manifest, text, name, new_paths)
                 layer = LayerRecord(
                     id=self.id_provider("lyr"),
                     name=name,
@@ -594,7 +673,13 @@ class ProjectService:
                     [layer.id],
                     [],
                     [asset.id],
-                    {"name": name, "x": x, "y": y, "opacity": opacity, "text": text_parameters},
+                    {
+                        "name": name,
+                        "x": x,
+                        "y": y,
+                        "opacity": opacity,
+                        "text": text.model_dump(mode="json"),
+                    },
                     engine_name=RENDERER_NAME,
                     engine_version=RENDERER_VERSION,
                 )
@@ -603,13 +688,42 @@ class ProjectService:
                 self._commit(project_dir, manifest)
                 return manifest, asset, layer, operation
             except Exception:
-                if atlas_created is not None:
-                    atlas_created.unlink(missing_ok=True)
-                if created_destination and destination is not None:
-                    destination.unlink(missing_ok=True)
+                _remove_files(new_paths)
                 raise
-            finally:
-                stage.unlink(missing_ok=True)
+
+    def _store_text_asset(
+        self,
+        project_dir: Path,
+        manifest: ProjectManifest,
+        text: RichTextLayerOptions,
+        name: str,
+        new_paths: list[Path],
+    ) -> AssetRecord:
+        stage = self._stage_path(project_dir, ".png")
+        try:
+            rendered = self.text_renderer.render(text, stage)
+            content, atlas_created = self._store_text_atlas(project_dir, manifest, rendered, name)
+            if atlas_created is not None:
+                new_paths.append(atlas_created)
+            return self._store_rendered_asset(
+                project_dir,
+                manifest,
+                stage,
+                new_paths,
+                ImageInfo("PNG", rendered.width, rendered.height, "srgba", "sRGB", "", 8),
+                name,
+                sha256_json(
+                    {
+                        "operation": "text_layer_create",
+                        "parameters": text.model_dump(mode="json"),
+                        "renderer": RENDERER_NAME,
+                        "renderer_version": RENDERER_VERSION,
+                    }
+                ),
+                text_content=content,
+            )
+        finally:
+            stage.unlink(missing_ok=True)
 
     def _store_text_atlas(
         self, project_dir: Path, manifest: ProjectManifest, rendered: RenderedText, name: str
@@ -686,56 +800,9 @@ class ProjectService:
             self._expect_revision(manifest, expected_revision)
             if len(manifest.layers) >= MAX_LAYERS:
                 raise invalid("The project has reached its 256-layer limit.")
-            vector_parameters = vector.model_dump(mode="json")
-            operation_hash = sha256_json(
-                {
-                    "operation": "vector_layer_create",
-                    "parameters": vector_parameters,
-                    "renderer": "ImageMagick",
-                    "renderer_version": self.engine.version,
-                }
-            )
-            stage = self._stage_path(project_dir, ".png")
-            destination: Path | None = None
-            created_destination = False
+            new_paths: list[Path] = []
             try:
-                render_vector(vector, stage, self.engine)
-                info = self.engine.inspect(stage)
-                if (info.width, info.height) != (vector.width, vector.height):
-                    raise invalid("Vector renderer produced an unexpected viewport size.")
-                content = VectorAssetContent(options=vector.model_copy(deep=True))
-                checksum = sha256_file(stage)
-                asset = next(
-                    (
-                        item
-                        for item in manifest.assets
-                        if item.sha256 == checksum
-                        and item.vector_content == content
-                        and item.text_content is None
-                    ),
-                    None,
-                )
-                if asset is None:
-                    if len(manifest.assets) >= MAX_ASSETS:
-                        raise invalid("The project has reached its 1,024-asset limit.")
-                    relative = f"assets/derived/{checksum}.png"
-                    destination = project_dir / relative
-                    if not destination.exists():
-                        os.replace(stage, destination)
-                        created_destination = True
-                    asset = self._asset_record(
-                        AssetKind.DERIVED,
-                        relative,
-                        destination,
-                        info,
-                        f"{name}.png",
-                        operation_hash,
-                        warnings=[
-                            "Vector preview is rendered in sRGB without an embedded ICC profile."
-                        ],
-                    )
-                    asset.vector_content = content
-                    manifest.assets.append(asset)
+                asset = self._store_vector_asset(project_dir, manifest, vector, name, new_paths)
                 layer = LayerRecord(
                     id=self.id_provider("lyr"),
                     name=name,
@@ -749,20 +816,108 @@ class ProjectService:
                     [layer.id],
                     [],
                     [asset.id],
-                    {"name": name, "x": x, "y": y, "opacity": opacity, "vector": vector_parameters},
-                    engine_name="ImageMagick",
-                    engine_version=self.engine.version,
+                    {
+                        "name": name,
+                        "x": x,
+                        "y": y,
+                        "opacity": opacity,
+                        "vector": vector.model_dump(mode="json"),
+                    },
                 )
                 manifest.layers.append(layer)
                 manifest.operations.append(operation)
                 self._commit(project_dir, manifest)
                 return manifest, asset, layer, operation
             except Exception:
-                if created_destination and destination is not None:
-                    destination.unlink(missing_ok=True)
+                _remove_files(new_paths)
                 raise
-            finally:
-                stage.unlink(missing_ok=True)
+
+    def _store_vector_asset(
+        self,
+        project_dir: Path,
+        manifest: ProjectManifest,
+        vector: VectorLayerOptions,
+        name: str,
+        new_paths: list[Path],
+    ) -> AssetRecord:
+        stage = self._stage_path(project_dir, ".png")
+        try:
+            render_vector(vector, stage, self.engine)
+            info = self.engine.inspect(stage)
+            if (info.width, info.height) != (vector.width, vector.height):
+                raise invalid("Vector renderer produced an unexpected viewport size.")
+            return self._store_rendered_asset(
+                project_dir,
+                manifest,
+                stage,
+                new_paths,
+                info,
+                name,
+                sha256_json(
+                    {
+                        "operation": "vector_layer_create",
+                        "parameters": vector.model_dump(mode="json"),
+                        "renderer": "ImageMagick",
+                        "renderer_version": self.engine.version,
+                    }
+                ),
+                vector_content=VectorAssetContent(options=vector.model_copy(deep=True)),
+            )
+        finally:
+            stage.unlink(missing_ok=True)
+
+    def _store_rendered_asset(
+        self,
+        project_dir: Path,
+        manifest: ProjectManifest,
+        stage: Path,
+        new_paths: list[Path],
+        info: ImageInfo,
+        name: str | None,
+        operation_hash: str,
+        *,
+        text_content: TextAssetContent | None = None,
+        vector_content: VectorAssetContent | None = None,
+    ) -> AssetRecord:
+        checksum = sha256_file(stage)
+        for asset in manifest.assets:
+            if (
+                asset.kind is AssetKind.DERIVED
+                and asset.role is AssetRole.IMAGE
+                and asset.sha256 == checksum
+                and asset.text_content == text_content
+                and asset.vector_content == vector_content
+                and asset.operation_hash == operation_hash
+            ):
+                if sha256_file(self._asset_path(project_dir, asset.path)) != checksum:
+                    raise EditorError("PROJECT_INVALID", f"Asset {asset.id} is damaged.")
+                return asset
+        if len(manifest.assets) >= MAX_ASSETS:
+            raise invalid("The project has reached its 1,024-asset limit.")
+        relative = f"assets/derived/{checksum}.png"
+        destination = project_dir / relative
+        if not destination.exists():
+            os.replace(stage, destination)
+            new_paths.append(destination)
+        elif sha256_file(self._asset_path(project_dir, relative)) != checksum:
+            raise EditorError("PROJECT_INVALID", "An existing rendered asset is damaged.")
+        warnings = []
+        if text_content is not None or vector_content is not None:
+            kind = "Text" if text_content is not None else "Vector preview"
+            warnings.append(f"{kind} is rendered in sRGB without an embedded ICC profile.")
+        asset = self._asset_record(
+            AssetKind.DERIVED,
+            relative,
+            destination,
+            info,
+            f"{name}.png" if name is not None else None,
+            operation_hash,
+            warnings=warnings,
+        )
+        asset.text_content = text_content
+        asset.vector_content = vector_content
+        manifest.assets.append(asset)
+        return asset
 
     def position_layer(
         self,
@@ -791,6 +946,292 @@ class ProjectService:
             self._commit(project_dir, manifest)
             return manifest, layer, operation
 
+    def edit_layer(
+        self,
+        workspace_id: str,
+        project_path: str,
+        layer_id: str,
+        changes: LayerPatch,
+        expected_revision: int,
+    ) -> tuple[ProjectManifest, LayerRecord, OperationRecord]:
+        project_dir = self._project_dir(workspace_id, project_path, must_exist=True)
+        with self._lock(project_dir):
+            manifest = self._load(project_dir)
+            self._expect_revision(manifest, expected_revision)
+            layer = self._find_layer(manifest, layer_id)
+            old_asset = layer.asset_id
+            updates = changes.model_dump(exclude_unset=True, mode="json")
+            new_paths: list[Path] = []
+            try:
+                for key in ("name", "x", "y", "opacity", "visible"):
+                    if key in updates:
+                        setattr(layer, key, updates[key])
+                if changes.index is not None:
+                    if changes.index >= len(manifest.layers):
+                        raise invalid("Layer index must be within the bottom-to-top layer order.")
+                    manifest.layers.remove(layer)
+                    manifest.layers.insert(changes.index, layer)
+                if {"content", "transforms", "mask", "adjustments", "shadow"} & updates.keys():
+                    edits = self._layer_edits(manifest, layer)
+                    content = changes.content
+                    if isinstance(content, TextLayerContent):
+                        edits.source_asset_id = self._store_text_asset(
+                            project_dir, manifest, content.text, layer.name, new_paths
+                        ).id
+                    elif isinstance(content, VectorLayerContent):
+                        edits.source_asset_id = self._store_vector_asset(
+                            project_dir, manifest, content.vector, layer.name, new_paths
+                        ).id
+                    elif isinstance(content, ImageLayerContent):
+                        replacement = self._find_asset(manifest, content.asset_id)
+                        if replacement.role is not AssetRole.IMAGE:
+                            raise invalid("Layer content requires an image asset.")
+                        edits.source_asset_id = replacement.id
+                    for key in ("transforms", "mask", "adjustments", "shadow"):
+                        if key in updates:
+                            setattr(edits, key, getattr(changes, key))
+                    layer.asset_id = self._render_edit(
+                        project_dir, manifest, layer, edits, new_paths
+                    ).id
+                    layer.edits = edits
+                    updates["edits"] = edits.model_dump(mode="json")
+                operation = self._operation(
+                    "layer_edit",
+                    [layer.id],
+                    [old_asset],
+                    [layer.asset_id]
+                    if layer.edits is not None
+                    and layer.asset_id not in {old_asset, layer.edits.source_asset_id}
+                    else [],
+                    updates,
+                )
+                manifest.operations.append(operation)
+                self._commit(project_dir, manifest)
+                return manifest, layer, operation
+            except Exception:
+                _remove_files(new_paths)
+                raise
+
+    def change_layer_stack(
+        self,
+        workspace_id: str,
+        project_path: str,
+        layer_id: str,
+        expected_revision: int,
+        action: Literal["duplicate", "remove"],
+        name: str | None = None,
+    ) -> tuple[ProjectManifest, LayerRecord, OperationRecord]:
+        project_dir = self._project_dir(workspace_id, project_path, must_exist=True)
+        with self._lock(project_dir):
+            manifest = self._load(project_dir)
+            self._expect_revision(manifest, expected_revision)
+            layer = self._find_layer(manifest, layer_id)
+            if action == "duplicate":
+                if len(manifest.layers) >= MAX_LAYERS:
+                    raise invalid("The project has reached its 256-layer limit.")
+                index = manifest.layers.index(layer)
+                layer = layer.model_copy(deep=True)
+                layer.id = self.id_provider("lyr")
+                layer.name = name or f"{layer.name[:123]} copy"
+                manifest.layers.insert(index + 1, layer)
+            else:
+                manifest.layers.remove(layer)
+            operation = self._operation(
+                f"layer_{action}", [layer.id], [layer.asset_id], [], {"source_layer_id": layer_id}
+            )
+            manifest.operations.append(operation)
+            self._commit(project_dir, manifest)
+            return manifest, layer, operation
+
+    @staticmethod
+    def _legacy_edit_producers(manifest: ProjectManifest) -> dict[str, OperationRecord]:
+        producers: dict[str, OperationRecord] = {}
+        for operation in manifest.operations:
+            if operation.type in {
+                "background_remove",
+                "transform_crop",
+                "transform_resize",
+                "layer_edit",
+            }:
+                for asset_id in operation.output_asset_ids:
+                    if asset_id not in operation.input_asset_ids:
+                        producers.setdefault(asset_id, operation)
+        return producers
+
+    def _layer_edits(
+        self,
+        manifest: ProjectManifest,
+        layer: LayerRecord,
+        producers: dict[str, OperationRecord] | None = None,
+    ) -> LayerEdits:
+        if layer.edits is not None:
+            return layer.edits.model_copy(deep=True)
+        # Trace known operations when a legacy layer's source or geometry needs editing.
+        if producers is None:
+            producers = self._legacy_edit_producers(manifest)
+        transforms: list[LayerTransform] = []
+        current = layer.asset_id
+        seen = set()
+        while current in producers:
+            if current in seen:
+                raise invalid("Layer source history is cyclic.")
+            seen.add(current)
+            operation = producers[current]
+            parameters = operation.parameters
+            if operation.type == "background_remove":
+                return LayerEdits(
+                    source_asset_id=operation.input_asset_ids[0],
+                    transforms=list(reversed(transforms)),
+                    mask=SelectionLayerMask(selection_id=parameters["selection_id"]),
+                )
+            if operation.type == "layer_edit":
+                edits = LayerEdits.model_validate(parameters["edits"])
+                edits.transforms.extend(reversed(transforms))
+                edits.shadow = None
+                return edits
+            if operation.type == "transform_crop":
+                transforms.append(
+                    CropEdit.model_validate(
+                        {key: parameters[key] for key in ("x", "y", "width", "height")}
+                    )
+                )
+            else:
+                asset = self._find_asset(manifest, current)
+                document = parameters["target"] == TransformTarget.DOCUMENT.value
+                transforms.append(
+                    ResizeEdit(
+                        width=asset.width if document else parameters["width"],
+                        height=asset.height if document else parameters["height"],
+                        filter=parameters["filter"],
+                        aspect_policy=AspectPolicy.EXACT
+                        if document
+                        else parameters["aspect_policy"],
+                    )
+                )
+            index = operation.output_asset_ids.index(current)
+            if index >= len(operation.input_asset_ids):
+                raise invalid("Layer transform history is missing its source asset.")
+            current = operation.input_asset_ids[index]
+        return LayerEdits(source_asset_id=current, transforms=list(reversed(transforms)))
+
+    def _selection_path(
+        self, project_dir: Path, manifest: ProjectManifest, edits: LayerEdits
+    ) -> Path | None:
+        if not isinstance(edits.mask, SelectionLayerMask):
+            return None
+        selection = self._find_selection(manifest, edits.mask.selection_id)
+        if selection.source_asset_id != edits.source_asset_id:
+            raise invalid("The mask selection must belong to the layer's untransformed source.")
+        return self._asset_path(
+            project_dir, self._find_asset(manifest, selection.mask_asset_id).path
+        )
+
+    def _render_edit(
+        self,
+        project_dir: Path,
+        manifest: ProjectManifest,
+        layer: LayerRecord,
+        edits: LayerEdits,
+        new_paths: list[Path],
+    ) -> AssetRecord:
+        asset = self._find_asset(manifest, edits.source_asset_id)
+        source = self._asset_path(project_dir, asset.path)
+        selector = self._selection_path(project_dir, manifest, edits)
+        geometry = resolve_geometry((asset.width, asset.height), edits.transforms)
+        if edits.shadow is not None and edits.shadow.enabled and edits.shadow.opacity:
+            shadow_placement(geometry.size, edits.shadow)
+        source_effects = (edits.mask is not None and edits.mask.enabled) or any(
+            adjustment.enabled for adjustment in edits.adjustments
+        )
+        with TemporaryDirectory(prefix="layer-", dir=project_dir / ".staging") as temporary:
+            directory = Path(temporary)
+            if source_effects or edits.mask is not None:
+                with Image.open(source) as opened:
+                    pixels = edit_source_pixels(
+                        opened.convert("RGBA"), edits.mask, selector, edits.adjustments
+                    )
+                if source_effects:
+                    source = directory / "source.png"
+                    pixels.save(source)
+            if not edits.transforms and not source_effects:
+                return asset
+            for index, step in enumerate(edits.transforms):
+                stage = directory / f"transform-{index}.png"
+                if isinstance(step, CropEdit):
+                    self.engine.crop(source, stage, step.x, step.y, step.width, step.height)
+                elif isinstance(step, ResizeEdit):
+                    self.engine.resize(
+                        source,
+                        stage,
+                        step.width,
+                        step.height,
+                        step.filter,
+                        RESIZE_MODIFIERS[step.aspect_policy],
+                    )
+                else:
+                    with Image.open(source) as opened:
+                        opened.convert("RGBA").rotate(
+                            -step.degrees, resample=Image.Resampling.BICUBIC, expand=True
+                        ).save(stage)
+                source = stage
+            info = self.engine.inspect(source)
+            if geometry.size != (info.width, info.height):
+                raise invalid("The rendered transform and its editable geometry disagree.")
+            text = None
+            vector = None
+            if not source_effects and not any(
+                isinstance(step, RotateEdit) for step in edits.transforms
+            ):
+                text = self._recover_text_content(project_dir, manifest, asset, set())
+                vector = asset.vector_content
+                offset_x, offset_y = geometry.corners[0]
+                scale_x = (geometry.corners[1][0] - offset_x) / asset.width
+                scale_y = (geometry.corners[3][1] - offset_y) / asset.height
+                if text is not None:
+                    text = text.model_copy(
+                        update={
+                            "scale_x": text.scale_x * scale_x,
+                            "scale_y": text.scale_y * scale_y,
+                            "offset_x": text.offset_x * scale_x + offset_x,
+                            "offset_y": text.offset_y * scale_y + offset_y,
+                        }
+                    )
+                if vector is not None:
+                    vector = vector.model_copy(
+                        update={
+                            "scale_x": vector.scale_x * scale_x,
+                            "scale_y": vector.scale_y * scale_y,
+                            "offset_x": vector.offset_x * scale_x + offset_x,
+                            "offset_y": vector.offset_y * scale_y + offset_y,
+                        }
+                    )
+            return self._store_rendered_asset(
+                project_dir,
+                manifest,
+                source,
+                new_paths,
+                info,
+                layer.name,
+                sha256_json({"edits": edits.model_dump(mode="json", exclude={"shadow"})}),
+                text_content=text,
+                vector_content=vector,
+            )
+
+    def _append_transform(
+        self,
+        project_dir: Path,
+        manifest: ProjectManifest,
+        layer: LayerRecord,
+        step: LayerTransform,
+        new_paths: list[Path],
+    ) -> AssetRecord:
+        edits = self._layer_edits(manifest, layer)
+        edits.transforms.append(step)
+        asset = self._render_edit(project_dir, manifest, layer, edits, new_paths)
+        layer.asset_id = asset.id
+        layer.edits = edits
+        return asset
+
     def crop(
         self,
         workspace_id: str,
@@ -808,50 +1249,35 @@ class ProjectService:
             manifest = self._load(project_dir)
             self._expect_revision(manifest, expected_revision)
             parameters = {"target": target.value, "x": x, "y": y, "width": width, "height": height}
-            if target is TransformTarget.DOCUMENT:
-                if target_id is not None:
-                    raise invalid("target_id must be omitted for a document crop.")
-                if (
-                    x < 0
-                    or y < 0
-                    or x + width > manifest.canvas.width
-                    or y + height > manifest.canvas.height
-                ):
-                    raise invalid("Document crop bounds must stay within the canvas.")
-                manifest.canvas.width, manifest.canvas.height = width, height
-                for layer in manifest.layers:
-                    layer.x -= x
-                    layer.y -= y
-                operation = self._operation(
-                    "transform_crop", [manifest.project_id], [], [], parameters
-                )
-                derived = None
-            else:
-                layer = self._require_layer_target(manifest, target_id)
-                source_asset = self._find_asset(manifest, layer.asset_id)
-                if (
-                    x < 0
-                    or y < 0
-                    or x + width > source_asset.width
-                    or y + height > source_asset.height
-                ):
-                    raise invalid("Layer crop bounds must stay within the source asset.")
-                derived = self._derive(
-                    project_dir,
-                    manifest,
-                    source_asset,
-                    "crop",
-                    parameters,
-                    lambda source, output: self.engine.crop(source, output, x, y, width, height),
-                )
-                layer.asset_id = derived.id
-                operation = self._operation(
-                    "transform_crop", [layer.id], [source_asset.id], [derived.id], parameters
-                )
-                manifest.assets.append(derived)
-            manifest.operations.append(operation)
-            self._commit(project_dir, manifest)
-            return manifest, operation, derived
+            step = CropEdit(x=x, y=y, width=width, height=height)
+            new_paths: list[Path] = []
+            try:
+                if target is TransformTarget.DOCUMENT:
+                    if target_id is not None:
+                        raise invalid("target_id must be omitted for a document crop.")
+                    if x + width > manifest.canvas.width or y + height > manifest.canvas.height:
+                        raise invalid("Document crop bounds must stay within the canvas.")
+                    manifest.canvas.width, manifest.canvas.height = width, height
+                    for layer in manifest.layers:
+                        layer.x -= x
+                        layer.y -= y
+                    operation = self._operation(
+                        "transform_crop", [manifest.project_id], [], [], parameters
+                    )
+                    derived = None
+                else:
+                    layer = self._require_layer_target(manifest, target_id)
+                    prior = layer.asset_id
+                    derived = self._append_transform(project_dir, manifest, layer, step, new_paths)
+                    operation = self._operation(
+                        "transform_crop", [layer.id], [prior], [derived.id], parameters
+                    )
+                manifest.operations.append(operation)
+                self._commit(project_dir, manifest)
+                return manifest, operation, derived
+            except Exception:
+                _remove_files(new_paths)
+                raise
 
     def resize(
         self,
@@ -878,81 +1304,63 @@ class ProjectService:
                 "aspect_policy": aspect_policy.value,
                 "content_policy": content_policy.value if content_policy else None,
             }
-            modifier = {
-                AspectPolicy.EXACT: "!",
-                AspectPolicy.FIT: "",
-                AspectPolicy.FILL: "^",
-            }[aspect_policy]
+            step = ResizeEdit(
+                width=width, height=height, filter=resize_filter, aspect_policy=aspect_policy
+            )
             derived_assets: list[AssetRecord] = []
             input_ids: list[str] = []
-            output_ids: list[str] = []
-            if target is TransformTarget.LAYER:
-                if content_policy is not None:
-                    raise invalid("content_policy is only valid for document resize.")
-                layer = self._require_layer_target(manifest, target_id)
-                source_asset = self._find_asset(manifest, layer.asset_id)
-                derived = self._derive(
-                    project_dir,
-                    manifest,
-                    source_asset,
-                    "resize",
+            new_paths: list[Path] = []
+            try:
+                if target is TransformTarget.LAYER:
+                    if content_policy is not None:
+                        raise invalid("content_policy is only valid for document resize.")
+                    layer = self._require_layer_target(manifest, target_id)
+                    input_ids.append(layer.asset_id)
+                    derived_assets.append(
+                        self._append_transform(project_dir, manifest, layer, step, new_paths)
+                    )
+                    targets = [layer.id]
+                else:
+                    if target_id is not None:
+                        raise invalid("target_id must be omitted for document resize.")
+                    if content_policy is None:
+                        raise invalid("Document resize requires content_policy.")
+                    canvas = Canvas(
+                        width=width, height=height, background=manifest.canvas.background
+                    )
+                    if content_policy is ContentPolicy.SCALE_ALL:
+                        factor_x = width / manifest.canvas.width
+                        factor_y = height / manifest.canvas.height
+                        for layer in manifest.layers:
+                            asset = self._find_asset(manifest, layer.asset_id)
+                            layer_step = ResizeEdit(
+                                width=max(1, round(asset.width * factor_x)),
+                                height=max(1, round(asset.height * factor_y)),
+                                filter=resize_filter,
+                            )
+                            input_ids.append(asset.id)
+                            derived_assets.append(
+                                self._append_transform(
+                                    project_dir, manifest, layer, layer_step, new_paths
+                                )
+                            )
+                            layer.x = round(layer.x * factor_x)
+                            layer.y = round(layer.y * factor_y)
+                    manifest.canvas = canvas
+                    targets = [manifest.project_id]
+                operation = self._operation(
+                    "transform_resize",
+                    targets,
+                    input_ids,
+                    [item.id for item in derived_assets],
                     parameters,
-                    lambda source, output: self.engine.resize(
-                        source, output, width, height, resize_filter, modifier
-                    ),
                 )
-                manifest.assets.append(derived)
-                derived_assets.append(derived)
-                input_ids.append(source_asset.id)
-                output_ids.append(derived.id)
-                layer.asset_id = derived.id
-                targets = [layer.id]
-            else:
-                if target_id is not None:
-                    raise invalid("target_id must be omitted for document resize.")
-                if content_policy is None:
-                    raise invalid("Document resize requires content_policy.")
-                old_width, old_height = manifest.canvas.width, manifest.canvas.height
-                if content_policy is ContentPolicy.SCALE_ALL:
-                    factor_x, factor_y = width / old_width, height / old_height
-                    for layer in manifest.layers:
-                        source_asset = self._find_asset(manifest, layer.asset_id)
-                        layer_width = max(1, round(source_asset.width * factor_x))
-                        layer_height = max(1, round(source_asset.height * factor_y))
-                        layer_params = {
-                            **parameters,
-                            "layer_width": layer_width,
-                            "layer_height": layer_height,
-                        }
-                        derived = self._derive(
-                            project_dir,
-                            manifest,
-                            source_asset,
-                            "resize",
-                            layer_params,
-                            partial(
-                                self.engine.resize,
-                                width=layer_width,
-                                height=layer_height,
-                                resize_filter=resize_filter,
-                                modifier="!",
-                            ),
-                        )
-                        manifest.assets.append(derived)
-                        derived_assets.append(derived)
-                        input_ids.append(source_asset.id)
-                        output_ids.append(derived.id)
-                        layer.asset_id = derived.id
-                        layer.x = round(layer.x * factor_x)
-                        layer.y = round(layer.y * factor_y)
-                manifest.canvas.width, manifest.canvas.height = width, height
-                targets = [manifest.project_id]
-            operation = self._operation(
-                "transform_resize", targets, input_ids, output_ids, parameters
-            )
-            manifest.operations.append(operation)
-            self._commit(project_dir, manifest)
-            return manifest, operation, derived_assets
+                manifest.operations.append(operation)
+                self._commit(project_dir, manifest)
+                return manifest, operation, derived_assets
+            except Exception:
+                _remove_files(new_paths)
+                raise
 
     def object_select(
         self,
@@ -1131,8 +1539,12 @@ class ProjectService:
             if add_as_layer:
                 layer = LayerRecord(
                     id=self.id_provider("lyr"),
-                    name=f"{source.source_name or 'Subject'} cutout",
+                    name=f"{(source.source_name or 'Subject')[:121]} cutout",
                     asset_id=cutout.id,
+                    edits=LayerEdits(
+                        source_asset_id=source.id,
+                        mask=SelectionLayerMask(selection_id=selection.id),
+                    ),
                 )
                 manifest.layers.append(layer)
             parameters = (
@@ -1393,14 +1805,15 @@ class ProjectService:
         output = project_dir / "previews" / f"preview-r{manifest.revision}.png"
         stage = self._stage_path(project_dir, ".png")
         try:
-            self.engine.render(
-                manifest.canvas.width,
-                manifest.canvas.height,
-                manifest.canvas.background,
-                self._render_layers(project_dir, manifest),
-                stage,
-                preview_max=max_dimension,
-            )
+            with TemporaryDirectory(prefix="preview-", dir=project_dir / ".staging") as temporary:
+                self.engine.render(
+                    manifest.canvas.width,
+                    manifest.canvas.height,
+                    manifest.canvas.background,
+                    self._render_layers(project_dir, manifest, Path(temporary)),
+                    stage,
+                    preview_max=max_dimension,
+                )
             os.replace(stage, output)
         finally:
             stage.unlink(missing_ok=True)
@@ -1475,20 +1888,21 @@ class ProjectService:
         )
         stage = self._stage_path(project_dir, ".png")
         try:
-            self.engine.render(
-                manifest.canvas.width,
-                manifest.canvas.height,
-                manifest.canvas.background,
-                self._render_layers(project_dir, manifest),
-                stage,
-                preview_max=max_dimension,
-                safe_zone_margins=(
-                    resolved_margins["top"],
-                    resolved_margins["right"],
-                    resolved_margins["bottom"],
-                    resolved_margins["left"],
-                ),
-            )
+            with TemporaryDirectory(prefix="preview-", dir=project_dir / ".staging") as temporary:
+                self.engine.render(
+                    manifest.canvas.width,
+                    manifest.canvas.height,
+                    manifest.canvas.background,
+                    self._render_layers(project_dir, manifest, Path(temporary)),
+                    stage,
+                    preview_max=max_dimension,
+                    safe_zone_margins=(
+                        resolved_margins["top"],
+                        resolved_margins["right"],
+                        resolved_margins["bottom"],
+                        resolved_margins["left"],
+                    ),
+                )
             os.replace(stage, output)
         finally:
             stage.unlink(missing_ok=True)
@@ -1548,6 +1962,16 @@ class ProjectService:
     ) -> tuple[ProjectManifest, ExportRecord]:
         project_dir = self._project_dir(workspace_id, project_path, must_exist=True)
         output = self.registry.resolve(workspace_id, output_path, must_exist=False)
+        root = self.registry.root(workspace_id)
+        parts = output.relative_to(root).parts
+        if any(
+            directory.casefold().endswith(".image-work")
+            and child.casefold() in {"assets", ".staging"}
+            for directory, child in zip(parts, parts[1:], strict=False)
+        ):
+            raise invalid(
+                "Choose a delivery path outside the project's immutable assets and staging."
+            )
         expected_suffixes = {
             ImageFormat.PNG: {".png"},
             ImageFormat.JPEG: {".jpg", ".jpeg"},
@@ -1564,17 +1988,35 @@ class ProjectService:
         if image_format is ImageFormat.PSD and metadata_policy is not MetadataPolicy.STRIP:
             raise invalid("PSD export only supports metadata_policy=strip.")
         output.parent.mkdir(parents=True, exist_ok=True)
-        psd_result: PsdExportResult | None = None
-        inspection: dict[str, Any] | None = None
         export_id = self.id_provider("exp")
-        root = self.registry.root(workspace_id)
-        with self._lock(project_dir):
+        with self._lock(project_dir), self._delivery_lock(output):
             manifest = self._load(project_dir)
             self._expect_revision(manifest, expected_revision)
-            stage = self._stage_path(project_dir, output.suffix.casefold())
-            try:
+            if output.exists() and not overwrite:
+                raise conflict("The export already exists; explicit overwrite is required.")
+            with TemporaryDirectory(prefix=".image-export-", dir=output.parent) as temporary:
+                directory = Path(temporary)
+                stage = directory / f"delivery{output.suffix.casefold()}"
+                parameters: dict[str, Any] = {
+                    "quality": quality,
+                    "chroma_subsampling": "4:2:0" if image_format is ImageFormat.JPEG else None,
+                    "background": background,
+                    "metadata_policy": metadata_policy.value,
+                }
+                inspection_pointer = None
+                inspection_revision = None
                 if image_format is ImageFormat.PSD:
                     sources = self._psd_layers(project_dir, manifest)
+                    merged = None
+                    if any(layer.editable_source or layer.shadow for layer in sources):
+                        merged = directory / "merged.png"
+                        self.engine.render(
+                            manifest.canvas.width,
+                            manifest.canvas.height,
+                            manifest.canvas.background,
+                            self._render_layers(project_dir, manifest, directory),
+                            merged,
+                        )
                     psd_result = self.psd_exporter.export(
                         stage,
                         manifest.canvas.width,
@@ -1583,128 +2025,113 @@ class ProjectService:
                         sources,
                         include_safe_zone_guides=include_safe_zone_guides,
                         safe_zone_margin_pixels=safe_zone_margin_pixels,
+                        merged_preview=merged,
                     )
                     digest = sha256_file(stage)
-                    inspection = self._commit_psd_export(
+                    inspection, inspection_pointer = self._stage_psd_inspection(
                         root,
                         output,
-                        stage,
-                        overwrite,
                         manifest,
                         sources,
                         export_id,
                         digest,
                         include_layer_inspection,
+                        merged,
+                    )
+                    inspection_revision = inspection.get("revision_id")
+                    parameters.update(
+                        {
+                            "layered": True,
+                            "layer_count": len(manifest.layers),
+                            "backend": psd_result.backend,
+                            "validation": psd_result.validation,
+                            "native_fallback_from": psd_result.fallback_from,
+                            "layer_inspection": inspection,
+                            "warnings": list(psd_result.warnings),
+                            "safe_zone_guides": [
+                                {
+                                    "position_pixels": position / 32,
+                                    "orientation": "horizontal" if direction else "vertical",
+                                }
+                                for position, direction in psd_result.guides
+                            ],
+                        }
                     )
                 else:
                     self.engine.render(
                         manifest.canvas.width,
                         manifest.canvas.height,
                         manifest.canvas.background,
-                        self._render_layers(project_dir, manifest),
+                        self._render_layers(project_dir, manifest, directory),
                         stage,
                         jpeg_quality=quality if image_format is ImageFormat.JPEG else None,
                         jpeg_background=background,
                         metadata_strip=metadata_policy is MetadataPolicy.STRIP,
                     )
                     digest = sha256_file(stage)
-                    self._commit_export_file(stage, output, overwrite)
-            finally:
-                stage.unlink(missing_ok=True)
-            parameters: dict[str, Any] = {
-                "quality": quality,
-                "chroma_subsampling": "4:2:0" if image_format is ImageFormat.JPEG else None,
-                "background": background,
-                "metadata_policy": metadata_policy.value,
-            }
-            if image_format is ImageFormat.PSD:
-                if psd_result is None:
-                    raise RuntimeError("PSD export completed without backend provenance.")
-                parameters.update(
-                    {
-                        "layered": True,
-                        "layer_count": len(manifest.layers),
-                        "backend": psd_result.backend,
-                        "validation": psd_result.validation,
-                        "native_fallback_from": psd_result.fallback_from,
-                        "layer_inspection": inspection,
-                        "warnings": list(psd_result.warnings),
-                        "safe_zone_guides": [
-                            {
-                                "position_pixels": position / 32,
-                                "orientation": "horizontal" if direction else "vertical",
-                            }
-                            for position, direction in psd_result.guides
-                        ],
-                    }
+                history = self._history(manifest)
+                snapshot_id = (
+                    history.timeline[history.cursor]
+                    if image_format is not ImageFormat.JPEG
+                    else None
                 )
-            record = ExportRecord(
-                id=export_id,
-                format=image_format,
-                path=relative_to_root(output, root),
-                sha256=digest,
-                width=manifest.canvas.width,
-                height=manifest.canvas.height,
-                parameters=parameters,
-                created_at=self.time_provider(),
-            )
-            operation = self._operation(
-                f"export_{image_format.value.casefold()}",
-                [manifest.project_id],
-                [layer.asset_id for layer in manifest.layers],
-                [],
-                record.parameters,
-            )
-            manifest.exports.append(record)
-            manifest.operations.append(operation)
-            self._commit(project_dir, manifest)
-            return manifest, record
+                record = ExportRecord(
+                    id=export_id,
+                    format=image_format,
+                    path=relative_to_root(output, root),
+                    sha256=digest,
+                    width=manifest.canvas.width,
+                    height=manifest.canvas.height,
+                    parameters=parameters,
+                    created_at=self.time_provider(),
+                    source_revision=manifest.revision if snapshot_id is not None else None,
+                    snapshot_id=snapshot_id,
+                )
+                operation = self._operation(
+                    f"export_{image_format.value.casefold()}",
+                    [manifest.project_id],
+                    [layer.asset_id for layer in manifest.layers],
+                    [],
+                    record.parameters,
+                )
+                manifest.exports.append(record)
+                manifest.operations.append(operation)
+                with self._publish_delivery(
+                    stage, output, overwrite, inspection_pointer, inspection_revision
+                ):
+                    self._commit(project_dir, manifest)
+                return manifest, record
 
-    def _commit_psd_export(
+    def _stage_psd_inspection(
         self,
         root: Path,
         output: Path,
-        stage: Path,
-        overwrite: bool,
         manifest: ProjectManifest,
         sources: list[PsdLayerSource],
         export_id: str,
         digest: str,
         include_inspection: bool,
-    ) -> dict[str, Any]:
+        merged: Path | None,
+    ) -> tuple[dict[str, Any], Path | None]:
         bundle = inspection_directory(output)
-        disabled = {"status": "disabled" if not include_inspection else "unavailable"}
+        status = {"status": "unavailable" if include_inspection else "disabled"}
+        current = bundle / "current.json"
         if not include_inspection and not bundle.exists():
-            self._commit_export_file(stage, output, overwrite)
-            return disabled
+            return status, None
         try:
-            if bundle.is_symlink():
-                raise OSError("Layer inspection directory must be a real directory")
+            if bundle.resolve() != bundle or current.resolve() != current:
+                raise invalid("The PSD inspection directory or pointer must not be a symlink.")
             bundle.mkdir(exist_ok=True)
         except OSError:
-            # A PSD remains usable when its optional companion cannot be created.
-            self._commit_export_file(stage, output, overwrite)
-            return disabled
-
-        lock = FileLock(str(bundle / ".publish.lock"), timeout=30)
-        if Path(lock.lock_file).is_symlink():
-            raise invalid("The layer inspection publishing lock is unavailable.")
+            return status, None
+        if not include_inspection:
+            return status, current
         try:
-            with lock:
-                if output.exists() and not overwrite:
-                    raise conflict("The export already exists; explicit overwrite is required.")
-                current = bundle / "current.json"
-                current.unlink(missing_ok=True)
-                self._commit_export_file(stage, output, overwrite)
-                if not include_inspection:
-                    return disabled
-                try:
-                    revision = build_inspection(bundle, manifest, sources, export_id, digest)
-                    publish_inspection(bundle, revision)
-                except (OSError, ValueError, Image.DecompressionBombError):
-                    return disabled
-        except Timeout as exc:
-            raise conflict("Another PSD export is publishing to the same destination.") from exc
+            revision = build_inspection(
+                bundle, manifest, sources, export_id, digest, merged_preview=merged
+            )
+        except (OSError, ValueError, Image.DecompressionBombError):
+            return status, current
         return {
             "status": "ready",
             "schema_version": 1,
@@ -1712,74 +2139,57 @@ class ProjectService:
             "manifest_path": relative_to_root(bundle / revision / "manifest.json", root),
             "preview_path": relative_to_root(bundle / revision / "preview.png", root),
             "pick_map_path": relative_to_root(bundle / revision / "pick-map.u16.gz", root),
-        }
+        }, current
 
-    def _derive(
+    @contextmanager
+    def _publish_delivery(
         self,
-        project_dir: Path,
-        manifest: ProjectManifest,
-        source_asset: AssetRecord,
-        operation_type: str,
-        parameters: dict[str, Any],
-        generate: Callable[[Path, Path], None],
-    ) -> AssetRecord:
-        if len(manifest.assets) >= MAX_ASSETS:
-            raise invalid("The project has reached its 1,024-asset limit.")
-        operation_hash = sha256_json(
-            {
-                "input_sha256": source_asset.sha256,
-                "operation": operation_type,
-                "parameters": parameters,
-                "engine": "ImageMagick",
-                "engine_version": self.engine.version,
-            }
-        )
-        extension = ".png"
-        relative = f"assets/derived/{operation_hash}{extension}"
-        output = project_dir / relative
-        if not output.exists():
-            stage = self._stage_path(project_dir, extension)
-            try:
-                generate(self._asset_path(project_dir, source_asset.path), stage)
-                os.replace(stage, output)
-            finally:
-                stage.unlink(missing_ok=True)
-        info = self.engine.inspect(output)
-        derived = self._asset_record(
-            AssetKind.DERIVED,
-            relative,
-            output,
-            info,
-            None,
-            operation_hash,
-        )
-        if source_asset.text_content is not None and operation_type in {"crop", "resize"}:
-            content = source_asset.text_content.model_copy(deep=True)
-            if operation_type == "crop":
-                content.offset_x -= parameters["x"]
-                content.offset_y -= parameters["y"]
+        stage: Path,
+        output: Path,
+        overwrite: bool,
+        inspection_pointer: Path | None,
+        inspection_revision: str | None,
+    ) -> Iterator[None]:
+        backup = stage.parent / "previous-delivery"
+        if overwrite and output.exists():
+            shutil.copyfile(output, backup)
+        previous_pointer = stage.parent / "previous-inspection"
+        if inspection_pointer is not None and inspection_pointer.exists():
+            shutil.copyfile(inspection_pointer, previous_pointer)
+        self._commit_export_file(stage, output, overwrite)
+        try:
+            if inspection_pointer is not None:
+                if inspection_revision is None:
+                    inspection_pointer.unlink(missing_ok=True)
+                else:
+                    publish_inspection(inspection_pointer.parent, inspection_revision)
+            yield
+        except Exception:
+            if backup.exists():
+                os.replace(backup, output)
             else:
-                factor_x = derived.width / source_asset.width
-                factor_y = derived.height / source_asset.height
-                content.scale_x *= factor_x
-                content.scale_y *= factor_y
-                content.offset_x *= factor_x
-                content.offset_y *= factor_y
-            derived.text_content = content
-        if source_asset.vector_content is not None and operation_type in {"crop", "resize"}:
-            vector_content = source_asset.vector_content.model_copy(deep=True)
-            if operation_type == "crop":
-                vector_content.offset_x -= parameters["x"]
-                vector_content.offset_y -= parameters["y"]
-            else:
-                factor_x = derived.width / source_asset.width
-                factor_y = derived.height / source_asset.height
-                vector_content.scale_x *= factor_x
-                vector_content.scale_y *= factor_y
-                vector_content.offset_x *= factor_x
-                vector_content.offset_y *= factor_y
-            derived.vector_content = vector_content
-        return derived
+                output.unlink(missing_ok=True)
+            if inspection_pointer is not None:
+                if previous_pointer.exists():
+                    os.replace(previous_pointer, inspection_pointer)
+                else:
+                    inspection_pointer.unlink(missing_ok=True)
+            raise
+
+    @contextmanager
+    def _delivery_lock(self, output: Path) -> Iterator[None]:
+        locks = output.parent / ".image-editor-locks"
+        if locks.resolve() != locks:
+            raise invalid("The workspace export lock directory must not be a symlink.")
+        locks.mkdir(exist_ok=True)
+        lock_path = locks / (sha256_json(os.path.normcase(str(output))) + ".lock")
+        if lock_path.resolve() != lock_path:
+            raise invalid("The workspace export lock must not be a symlink.")
+        try:
+            with FileLock(str(lock_path), timeout=30):
+                yield
+        except Timeout as exc:
+            raise conflict("Another export is publishing to the same destination.") from exc
 
     def _asset_record(
         self,
@@ -1830,9 +2240,12 @@ class ProjectService:
     ) -> OperationRecord:
         project_operation = operation_type in {
             "layer_add",
+            "layer_edit",
+            "layer_duplicate",
+            "layer_remove",
             "composite_overlay",
             "transform_position",
-        }
+        } or operation_type.startswith("project_")
         return OperationRecord(
             id=self.id_provider("op"),
             type=operation_type,
@@ -1848,12 +2261,32 @@ class ProjectService:
         )
 
     def _commit(self, project_dir: Path, manifest: ProjectManifest) -> None:
+        history = self._history(manifest)
+        snapshot, key = self._snapshot(manifest)
+        if key != history.timeline[history.cursor]:
+            history.snapshots.setdefault(key, snapshot)
+            history.timeline = [*history.timeline[: history.cursor + 1], key]
+            history.cursor = len(history.timeline) - 1
         manifest.schema_version = SCHEMA_VERSION
         manifest.plugin_version = PLUGIN_VERSION
         manifest.revision += 1
         manifest.updated_at = self.time_provider()
         validated = ProjectManifest.model_validate(manifest.model_dump(mode="python"))
         atomic_write_json(project_dir / MANIFEST_NAME, validated.model_dump(mode="json"))
+
+    @staticmethod
+    def _snapshot(manifest: ProjectManifest) -> tuple[DocumentSnapshot, str]:
+        state = DocumentSnapshot(
+            name=manifest.name, canvas=manifest.canvas, layers=manifest.layers
+        ).model_copy(deep=True)
+        return state, sha256_json(state.model_dump(mode="json"))
+
+    @classmethod
+    def _history(cls, manifest: ProjectManifest) -> EditHistory:
+        if manifest.edit_history is None:
+            snapshot, key = cls._snapshot(manifest)
+            manifest.edit_history = EditHistory(snapshots={key: snapshot}, timeline=[key])
+        return manifest.edit_history
 
     def _project_dir(self, workspace_id: str, project_path: str, *, must_exist: bool) -> Path:
         if not project_path.endswith(".image-work"):
@@ -1863,11 +2296,22 @@ class ProjectService:
             raise not_found("The project directory does not exist.")
         return path
 
-    @staticmethod
-    def _load(project_dir: Path) -> ProjectManifest:
+    @classmethod
+    def _load(cls, project_dir: Path) -> ProjectManifest:
         manifest_path = project_dir / MANIFEST_NAME
         try:
-            return ProjectManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
+            manifest = ProjectManifest.model_validate_json(
+                manifest_path.read_text(encoding="utf-8")
+            )
+            history = cls._history(manifest)
+            current = history.snapshots[history.timeline[history.cursor]]
+            if (current.name, current.canvas, current.layers) != (
+                manifest.name,
+                manifest.canvas,
+                manifest.layers,
+            ):
+                raise ValueError("The active document does not match its history entry")
+            return manifest
         except FileNotFoundError as exc:
             raise not_found("The project manifest does not exist.") from exc
         except ValueError as exc:
@@ -1928,8 +2372,11 @@ class ProjectService:
 
     @staticmethod
     def _asset_path(project_dir: Path, relative: str) -> Path:
-        candidate = project_dir.joinpath(*Path(relative).parts).resolve(strict=True)
-        assets_root = (project_dir / "assets").resolve(strict=True)
+        assets_root = project_dir / "assets"
+        try:
+            candidate = project_dir.joinpath(*Path(relative).parts).resolve(strict=True)
+        except FileNotFoundError as exc:
+            raise not_found("The asset file does not exist.") from exc
         try:
             candidate.relative_to(assets_root)
         except ValueError as exc:
@@ -1939,26 +2386,61 @@ class ProjectService:
         return candidate
 
     def _render_layers(
-        self, project_dir: Path, manifest: ProjectManifest
+        self, project_dir: Path, manifest: ProjectManifest, staging: Path
     ) -> list[tuple[Path, int, int, float]]:
-        return [
-            (
-                self._asset_path(
-                    project_dir, layer.asset_id and self._find_asset(manifest, layer.asset_id).path
-                ),
-                layer.x,
-                layer.y,
-                layer.opacity,
-            )
-            for layer in manifest.layers
-            if layer.visible
-        ]
+        result = []
+        for layer in manifest.layers:
+            if not layer.visible:
+                continue
+            asset = self._find_asset(manifest, layer.asset_id)
+            source = self._asset_path(project_dir, asset.path)
+            x, y = layer.x, layer.y
+            shadow = layer.edits.shadow if layer.edits is not None else None
+            if shadow is not None and shadow.enabled and shadow.opacity > 0:
+                styled = staging / f"{layer.id}-shadow.png"
+                dx, dy = render_shadow(source, styled, shadow)
+                source = styled
+                x, y = x + dx, y + dy
+            result.append((source, x, y, layer.opacity))
+        return result
 
     def _psd_layers(self, project_dir: Path, manifest: ProjectManifest) -> list[PsdLayerSource]:
         result = []
+        producers = self._legacy_edit_producers(manifest)
         for layer in manifest.layers:
             asset = self._find_asset(manifest, layer.asset_id)
-            content = self._recover_text_content(project_dir, manifest, asset, set())
+            edits = self._layer_edits(manifest, layer, producers)
+            base = self._find_asset(manifest, edits.source_asset_id)
+            base_text = self._recover_text_content(project_dir, manifest, base, set())
+            editable_source = None
+            if (
+                edits.mask is not None
+                or edits.adjustments
+                or any(isinstance(step, RotateEdit) for step in edits.transforms)
+                or (edits.transforms and base_text is None and base.vector_content is None)
+            ):
+                geometry = resolve_geometry((base.width, base.height), edits.transforms)
+                if geometry.size != (asset.width, asset.height):
+                    raise unsupported(f"Layer {layer.name} has inconsistent editable geometry.")
+                selection = self._selection_path(project_dir, manifest, edits)
+                editable_source = PsdEditSource(
+                    source=str(self._asset_path(project_dir, base.path)),
+                    geometry=geometry,
+                    mask=edits.mask.model_dump(mode="json") if edits.mask is not None else None,
+                    selection_source=str(selection) if selection is not None else None,
+                    adjustments=[item.model_dump(mode="json") for item in edits.adjustments],
+                    text_content=base_text.model_dump(mode="json") if base_text else None,
+                    vector_content=base.vector_content.model_dump(mode="json")
+                    if base.vector_content
+                    else None,
+                    text_atlas_source=self._atlas_path(project_dir, manifest, base_text),
+                )
+            content = (
+                None
+                if editable_source
+                else self._recover_text_content(project_dir, manifest, asset, set())
+            )
+            vector = None if editable_source else asset.vector_content
             result.append(
                 PsdLayerSource(
                     source=self._asset_path(project_dir, asset.path),
@@ -1968,23 +2450,15 @@ class ProjectService:
                     opacity=layer.opacity,
                     visible=layer.visible,
                     text_content=content.model_dump(mode="json") if content else None,
-                    text_atlas_source=str(
-                        self._asset_path(
-                            project_dir, self._find_asset(manifest, content.atlas_asset_id).path
-                        )
-                    )
-                    if content is not None and content.atlas_asset_id is not None
-                    else None,
-                    vector_content=asset.vector_content.model_dump(mode="json")
-                    if asset.vector_content
-                    else None,
+                    text_atlas_source=self._atlas_path(project_dir, manifest, content),
+                    vector_content=vector.model_dump(mode="json") if vector else None,
                     vector_source=next(
                         (
                             str(self._asset_path(project_dir, candidate.path))
                             for candidate in manifest.assets
-                            if asset.vector_content is not None
+                            if vector is not None
                             and candidate.vector_content is not None
-                            and candidate.vector_content.options == asset.vector_content.options
+                            and candidate.vector_content.options == vector.options
                             and candidate.vector_content.scale_x == 1
                             and candidate.vector_content.scale_y == 1
                             and candidate.vector_content.offset_x == 0
@@ -1992,9 +2466,21 @@ class ProjectService:
                         ),
                         None,
                     ),
+                    editable_source=editable_source,
+                    shadow=edits.shadow.model_dump(mode="json")
+                    if edits.shadow is not None
+                    else None,
                 )
             )
         return result
+
+    def _atlas_path(
+        self, project_dir: Path, manifest: ProjectManifest, content: TextAssetContent | None
+    ) -> str | None:
+        if content is None or content.atlas_asset_id is None:
+            return None
+        atlas = self._find_asset(manifest, content.atlas_asset_id)
+        return str(self._asset_path(project_dir, atlas.path))
 
     def _recover_text_content(
         self, project_dir: Path, manifest: ProjectManifest, asset: AssetRecord, seen: set[str]
@@ -2070,6 +2556,9 @@ class ProjectService:
             os.replace(stage, output)
             return
         try:
+            if os.name == "nt":
+                os.rename(stage, output)
+                return
             os.link(stage, output)
         except FileExistsError as exc:
             raise conflict("The export already exists; explicit overwrite is required.") from exc

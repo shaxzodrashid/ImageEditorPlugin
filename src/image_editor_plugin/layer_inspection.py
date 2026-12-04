@@ -67,6 +67,8 @@ def build_inspection(
     sources: list[PsdLayerSource],
     export_id: str,
     psd_sha256: str,
+    *,
+    merged_preview: Path | None = None,
 ) -> str:
     """Install a content-addressed revision. Publish its pointer after the PSD commits."""
     canvas = manifest.canvas
@@ -121,6 +123,9 @@ def build_inspection(
     with TemporaryDirectory(prefix=".stage-", dir=bundle) as temporary:
         stage = Path(temporary)
         preview_path = stage / "preview.png"
+        if merged_preview is not None:
+            with Image.open(merged_preview) as merged:
+                preview = merged.convert("RGBA").resize((width, height), Image.Resampling.LANCZOS)
         preview.save(preview_path)
         raw = pick_map.tobytes(order="C")
         compressed = gzip.compress(raw, compresslevel=3, mtime=0)
