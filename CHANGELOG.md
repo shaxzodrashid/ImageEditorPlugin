@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.4 — Managed Google Fonts
+
+- Search and render Google Fonts through a separate service in managed Linux
+  workspaces. A persistent cache reuses full font faces across editor restarts.
+  The service never receives poster text. Editors without the socket keep local fonts.
+- Include editable project revisions and restoration of earlier exports.
+
 ## 0.9.3 — Marketplace version metadata
 
 - Restore the required timestamp suffix in the Codex plugin manifest. The

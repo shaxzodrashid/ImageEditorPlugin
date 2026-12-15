@@ -65,8 +65,9 @@ See [AI provider configuration](docs/AI_PROVIDERS.md) for the full model and opt
 The plugin accepts PNG and JPEG, uses ordered normal-blend pixel layers and immutable selection
 masks on an 8-bit sRGB canvas, and exports PNG, explicitly flattened JPEG, or a layered 8-bit RGB
 PSD. `font_search` finds installed local font families and Google Fonts. Pass a returned opaque
-`font_id` to `text_layer_create` to render a selected face; Google Fonts are downloaded as a
-bounded, cached TrueType glyph subset only when the text layer is created. `text_layer_create`
+`font_id` to `text_layer_create` to render a selected face. The desktop plugin requests a
+TrueType subset for the text. [Managed Google Fonts](#managed-google-fonts) uses full
+faces cached across workers and keeps text inside the editor. `text_layer_create`
 deterministically renders styled runs into a separate transparent PNG layer: use solid-color and
 gradient runs in the same sentence, with portable font or selected `font_id`, size, bold, italic,
 underline, and strikethrough controls. Text assets retain their full settings and resolved font
@@ -167,6 +168,32 @@ so the cache and MCP tool catalog refresh.
 
 Start with `system_preflight`, then register the narrowest filesystem root with
 `workspace_register`. Every subsequent path is relative to that root.
+
+## Managed Google Fonts
+
+The Linux MCP server started with `--managed-workspace` checks for a Unix socket at
+`/run/image-editor-fonts/broker.sock`. `system_preflight.outputs.google_fonts` reports
+`broker`, `disabled` (no socket), or `direct` (desktop). Google Fonts access does not
+enable image generation, web search, or any other provider tools.
+
+Run `python -I -m image_editor_plugin.font_broker` separately with a writable
+`/run/image-editor-fonts` directory and persistent `/var/cache/image-editor-fonts` storage.
+Give the broker no project mounts or credentials. Mount only the socket directory read-only
+in editor containers. The ProboxAI repository provides the Compose file and an MCP smoke
+test in `deploy/google-fonts/`. An editor without the socket retains installed fonts only.
+
+- `font_search` filters the catalog inside the editor. Choose a returned ID and an
+  available style. The current renderer supports regular (400), bold (700) and their
+  italic variants. `text_layer_create` retrieves each full face by ID and style.
+- The broker downloads metadata from `fonts.google.com`, styles from
+  [Google Fonts CSS2](https://developers.google.com/fonts/docs/css2), and TrueType
+  assets from `fonts.gstatic.com`. It accepts no custom URLs, redirects or poster text.
+- The SQLite cache verifies SHA-256 on reads, refreshes the catalog after one day and
+  faces after 30 days, and serves verified stale entries on temporary upstream failure.
+  Face payloads are limited to 20 MiB each and 512 MiB total with least-recently-used
+  eviction. The catalog, database overhead and transaction journal use additional space.
+- If the broker is unreachable, `source: all` returns local results with a warning and
+  `source: google` reports an error. Explicit Google IDs never silently change the font.
 
 ## Managed ProboxAI pilot
 

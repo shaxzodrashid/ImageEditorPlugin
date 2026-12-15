@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from urllib.parse import urlencode, urlparse
 
@@ -24,6 +26,26 @@ _MAX_FONT_RESPONSE_BYTES = 20 * 1024 * 1024
 _FONT_SUFFIXES = {".otf", ".ttf", ".ttc"}
 _FONT_CACHE_DIRECTORY = Path(tempfile.gettempdir()) / "image-editor-fonts"
 _GOOGLE_USER_AGENT = "Mozilla/5.0 (ImageEditorPlugin; font renderer)"
+FONT_SOCKET = Path("/run/image-editor-fonts/broker.sock")
+
+
+def bounded_get(client: httpx.Client, url: str, limit: int) -> bytes:
+    """Read at most limit bytes, including when the provider omits Content-Length."""
+    with client.stream(
+        "GET",
+        url,
+        headers={"User-Agent": _GOOGLE_USER_AGENT, "Accept-Encoding": "identity"},
+        follow_redirects=False,
+    ) as response:
+        response.raise_for_status()
+        if response.headers.get("content-encoding", "identity") != "identity":
+            raise dependency("Unexpected compressed font response.")
+        data = bytearray()
+        for chunk in response.iter_bytes(chunk_size=65536):
+            if len(data) + len(chunk) > limit:
+                raise resource_limit("Font response exceeded the permitted size.")
+            data.extend(chunk)
+        return bytes(data)
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,12 +62,29 @@ class FontService:
         self._client = client or httpx.Client(timeout=httpx.Timeout(30), follow_redirects=False)
         self._local_faces: list[_LocalFace] | None = None
         self._google_families: list[dict[str, Any]] | None = None
-        self._allow_google = True
+        self._allow_direct_google = True
+        self._broker: httpx.Client | None = None
+        self._render_files: tempfile.TemporaryDirectory[str] | None = None
+        self._render_lock = Lock()
+
+    def configure_managed(self, broker: httpx.Client | None) -> None:
+        """A managed editor has no direct provider access, even if its broker fails."""
+        self._allow_direct_google = False
+        self._broker = broker
+        self._google_families = None
 
     def use_local_fonts_only(self) -> None:
-        self._allow_google = False
+        self.configure_managed(None)
 
-    def search(self, query: str, options: FontSearchOptions) -> list[dict[str, Any]]:
+    @property
+    def google_mode(self) -> str:
+        if self._broker is not None:
+            return "broker"
+        return "direct" if self._allow_direct_google else "disabled"
+
+    def search(
+        self, query: str, options: FontSearchOptions, *, warnings: list[str] | None = None
+    ) -> list[dict[str, Any]]:
         normalized = query.strip()
         if not normalized:
             raise invalid("font search query cannot be blank")
@@ -53,10 +92,15 @@ class FontService:
         if options.source in {FontSource.LOCAL, FontSource.ALL}:
             results.extend(self._search_local(normalized))
         if options.source in {FontSource.GOOGLE, FontSource.ALL}:
-            if self._allow_google:
-                results.extend(self._search_google(normalized))
+            if self.google_mode != "disabled":
+                try:
+                    results.extend(self._search_google(normalized))
+                except EditorError:
+                    if self._broker is None or options.source != FontSource.ALL or warnings is None:
+                        raise
+                    warnings.append("Google Fonts unavailable. Only installed fonts were searched.")
             elif options.source == FontSource.GOOGLE:
-                raise unsupported("Google Fonts are disabled in the managed workspace.")
+                raise _google_disabled()
         results.sort(
             key=lambda item: (_rank(normalized, item["family"]), item["family"].casefold())
         )
@@ -70,9 +114,43 @@ class FontService:
         source, key = _split_font_id(style.font_id)
         if source == FontSource.LOCAL.value:
             return self._local_font(key, style)
-        if not self._allow_google:
-            raise unsupported("Google Fonts are disabled in the managed workspace.")
+        if self._broker is not None:
+            return self._managed_font(key, style)
+        if not self._allow_direct_google:
+            raise _google_disabled()
         return self._google_font(key, style, text)
+
+    def _broker_get(self, path: str) -> bytes:
+        assert self._broker is not None
+        try:
+            return bounded_get(self._broker, path, _MAX_FONT_RESPONSE_BYTES)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                raise invalid(
+                    "Unknown Google font ID or unavailable style. Search fonts again."
+                ) from exc
+            raise _broker_unavailable() from exc
+        except httpx.HTTPError as exc:
+            raise _broker_unavailable() from exc
+
+    def _managed_font(self, key: str, style: RichTextStyle) -> ImageFont.FreeTypeFont:
+        # The broker owns the durable cache. Pillow and editable PSD metadata need a
+        # private, file-backed copy for the lifetime of this editor process.
+        variant = ("700" if style.bold else "400") + ("i" if style.italic else "")
+        with self._render_lock:
+            if self._render_files is None:
+                self._render_files = tempfile.TemporaryDirectory(prefix="image-editor-faces-")
+            path = Path(self._render_files.name) / f"{key}-{variant}.ttf"
+            if not path.is_file():
+                data = self._broker_get(f"/v1/faces/{key}/{variant}")
+                with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+                    temp.write(data)
+                os.replace(temp.name, path)
+            try:
+                return ImageFont.truetype(path, style.font_size)
+            except OSError as exc:
+                path.unlink(missing_ok=True)
+                raise dependency("The managed font could not be opened.") from exc
 
     def _search_local(self, query: str) -> list[dict[str, Any]]:
         families: dict[str, list[_LocalFace]] = {}
@@ -134,8 +212,7 @@ class FontService:
                 item["family"]
                 for item in self._google_catalog()
                 if isinstance(item.get("family"), str)
-                and _font_id(FontSource.GOOGLE.value, item["family"]).removeprefix("google:")
-                == key
+                and _font_id(FontSource.GOOGLE.value, item["family"]).removeprefix("google:") == key
             ),
             None,
         )
@@ -188,10 +265,14 @@ class FontService:
     def _google_catalog(self) -> list[dict[str, Any]]:
         if self._google_families is not None:
             return self._google_families
-        response = self._get_text(_GOOGLE_METADATA_URL, "fonts.google.com")
         try:
+            response = (
+                self._broker_get("/v1/catalog").decode("utf-8")
+                if self._broker is not None
+                else self._get_text(_GOOGLE_METADATA_URL, "fonts.google.com")
+            )
             payload = json.loads(response.removeprefix(")]}'\n"))
-        except json.JSONDecodeError as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise dependency("Google Fonts returned an invalid font catalog; retry later.") from exc
         families = payload.get("familyMetadataList") if isinstance(payload, dict) else None
         if not isinstance(families, list):
@@ -229,6 +310,22 @@ class FontService:
                 ("Retry the font search or choose a local font.",),
             ) from exc
         return response
+
+
+def _google_disabled() -> EditorError:
+    return unsupported(
+        "Google Fonts are disabled in the managed workspace.",
+        "Choose an installed font or ask the operator to enable the managed font service.",
+    )
+
+
+def _broker_unavailable() -> EditorError:
+    return EditorError(
+        "PROVIDER_UNAVAILABLE",
+        "The managed Google Fonts service is unavailable.",
+        True,
+        ("Retry or choose an installed font.",),
+    )
 
 
 def _local_font_paths() -> list[Path]:
@@ -302,9 +399,7 @@ def _google_family_request(family: str, style: RichTextStyle) -> str:
 
 
 def _google_cache_path(family: str, bold: bool, italic: bool, text: str) -> Path:
-    digest = hashlib.sha256(
-        f"{family}\0{int(bold)}\0{int(italic)}\0{text}".encode()
-    ).hexdigest()
+    digest = hashlib.sha256(f"{family}\0{int(bold)}\0{int(italic)}\0{text}".encode()).hexdigest()
     return _FONT_CACHE_DIRECTORY / f"google-{digest}.ttf"
 
 

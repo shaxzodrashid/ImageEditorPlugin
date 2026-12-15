@@ -2171,7 +2171,7 @@
       "type": "string"
     },
     "plugin_version": {
-      "default": "0.9.3",
+      "default": "0.9.4",
       "title": "Plugin Version",
       "type": "string"
     },

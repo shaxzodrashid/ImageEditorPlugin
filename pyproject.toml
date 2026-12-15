@@ -1,6 +1,6 @@
 [project]
 name = "image-editor-plugin"
-version = "0.9.3"
+version = "0.9.4"
 description = "Web-grounded image discovery, AI generation, and deterministic editing for Codex"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -8,6 +8,8 @@ dependencies = [
   "filelock>=3.16,<4",
   "httpx>=0.28,<1",
   "mcp>=1.27,<2",
+  "starlette>=1,<2",
+  "uvicorn>=0.30,<1",
   "numpy==2.3.5",
   "pydantic>=2.10,<3",
   "Pillow>=11,<13",

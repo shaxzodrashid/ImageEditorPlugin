@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-PLUGIN_VERSION = "0.9.3"
+PLUGIN_VERSION = "0.9.4"
 SCHEMA_VERSION = "1.8.0"
 
 SAFE_ZONE_REFERENCE_WIDTH = 1080

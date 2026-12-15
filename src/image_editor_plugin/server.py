@@ -9,6 +9,7 @@ import sys
 import tempfile
 from typing import Any
 
+import httpx
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import Field
@@ -35,7 +36,7 @@ from .constants import (
 from .engine import ImageMagickEngine
 from .envelopes import run_enveloped
 from .errors import EditorError
-from .font_service import FontService
+from .font_service import FONT_SOCKET, FontService
 from .image_search import OpenAIImageSearchService
 from .layer_inspection import inspection_uris, read_inspection_asset
 from .models import (
@@ -96,7 +97,6 @@ PROVIDER_OPERATIONS = (
     "masked AI editing where supported",
     "Qwen semantic layer decomposition",
     "OpenAI web-grounded image search",
-    "installed and Google Fonts search",
 )
 
 mcp = FastMCP(
@@ -140,6 +140,7 @@ def system_preflight() -> dict[str, Any]:
                     "architecture": platform.machine(),
                 },
                 "workspace_mode": "managed" if registry.managed else "local",
+                "google_fonts": font_service.google_mode,
                 "temporary_directory": {
                     "path": temporary,
                     "writable": os.access(temporary, os.W_OK),
@@ -181,7 +182,10 @@ def system_capabilities() -> dict[str, Any]:
                     "export",
                     "layered PSD export",
                     "poster safe-zone validation",
-                    *(("installed fonts search",) if registry.managed else PROVIDER_OPERATIONS),
+                    *(() if registry.managed else PROVIDER_OPERATIONS),
+                    "installed and Google Fonts search"
+                    if font_service.google_mode != "disabled"
+                    else "installed fonts search",
                     "rich text to transparent PNG layer",
                     "PSD Type layers for solid-fill rich text",
                     "editable gradient-text spans with saved glyph atlases",
@@ -255,26 +259,34 @@ def ai_model_catalog() -> dict[str, Any]:
 
 @mcp.tool(annotations=OPEN_WORLD_READ)
 def font_search(query: str, options: FontSearchOptions | None = None) -> dict[str, Any]:
-    """Search installed fonts and Google Fonts; use a returned font_id in a text run to apply it."""
+    """Search installed and available Google Fonts. Use a returned font_id in a text run.
+
+    Check system_preflight.google_fonts for the configured source. Managed editors
+    can use Google Fonts only through the operator's font service.
+    """
 
     def action() -> dict[str, Any]:
         selected_options = options or FontSearchOptions()
-        if registry.managed and selected_options.source == FontSource.ALL:
-            selected_options = selected_options.model_copy(update={"source": FontSource.LOCAL})
-        results = font_service.search(query, selected_options)
+        warnings: list[str] = []
+        if font_service.google_mode == "disabled" and selected_options.source == FontSource.ALL:
+            warnings.append("Managed Google Fonts disabled. Only installed fonts were searched.")
+        results = font_service.search(query, selected_options, warnings=warnings)
         application = (
             "Set text.runs[].style.font_id to an exact result font_id. Local font IDs use "
             "installed families."
         )
-        if not registry.managed:
+        if font_service.google_mode == "direct":
             application += (
                 " Google IDs download/cache the requested TrueType glyph subset when "
                 "text_layer_create runs."
             )
+        elif font_service.google_mode == "broker" and not warnings:
+            application += " Google IDs use cached full faces without sharing run text."
         return {
+            "warnings": warnings,
             "outputs": {
                 "query": query.strip(),
-                "source": selected_options.source.value,
+                "source": "local" if warnings else selected_options.source.value,
                 "result_count": len(results),
                 "results": results,
                 "application": application,
@@ -1244,7 +1256,17 @@ def main() -> None:
             registry.bind_managed_root(options.managed_workspace)
         except (EditorError, OSError, ValueError):
             parser.error("--managed-workspace must be an existing canonical non-root directory")
-        font_service.use_local_fonts_only()
+        # Only the operator can mount the broker directory outside /workspace.
+        # Never use an environment-supplied proxy, endpoint, or workspace path.
+        broker = None
+        if sys.platform == "linux" and FONT_SOCKET.is_socket():
+            broker = httpx.Client(
+                transport=httpx.HTTPTransport(uds=str(FONT_SOCKET), trust_env=False),
+                base_url="http://fonts.internal",
+                trust_env=False,
+                timeout=45,
+            )
+        font_service.configure_managed(broker)
         for name in PROVIDER_TOOLS:
             mcp.remove_tool(name)
     mcp.run(transport="stdio")

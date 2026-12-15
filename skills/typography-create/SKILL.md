@@ -17,8 +17,10 @@ Spans preserve layout but do not reflow together; longer edits may require adjus
 3. If a specific typeface is required, call `font_search` before creating text. Query the desired
    name with `source: local`, `google`, or `all`; choose an exact returned `font_id`, then place it
    in the run's `style.font_id`. Never invent an ID, pass a filesystem path, or pass a font URL.
-   Google results are downloaded/cached as a bounded TrueType subset during `text_layer_create`;
-   use `sans`, `serif`, or `mono` when a portable fallback is appropriate. Keep each independently
+   Check `system_preflight.outputs.google_fonts`. Managed `broker` mode caches full faces across
+   sessions. In `disabled` mode only installed fonts are available. Desktop `direct` mode
+   downloads a glyph subset during `text_layer_create`. Check `available_styles` before applying
+   bold or italic. Use `sans`, `serif`, or `mono` for a portable fallback. Keep each independently
    styled portion as an ordered `runs` item and split only where a fill or format changes.
 4. Give every run a `font_size` and exactly one fill: `color` or `gradient`. Colors are
    `#RRGGBB` or `#RRGGBBAA`. A linear gradient needs two to eight strictly increasing stops from
