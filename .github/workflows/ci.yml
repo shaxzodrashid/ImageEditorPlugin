@@ -45,7 +45,9 @@ jobs:
       - name: Verify runner ImageMagick on Windows
         if: runner.os == 'Windows'
         shell: pwsh
-        run: magick -version
+        run: |
+          Get-Command magick -ErrorAction Stop | Select-Object -ExpandProperty Source
+          magick -version
       - run: uv sync --locked --dev
       - run: uv run ruff check .
       - run: uv run mypy
