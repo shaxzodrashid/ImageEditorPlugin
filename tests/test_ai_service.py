@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -58,12 +59,12 @@ class FakeAdapter:
         self, model: AIModelId, image: ProviderImage, options: dict[str, Any]
     ) -> ProviderResult:
         return ProviderResult(
-            (
-                ProviderImage(b"20x10;icc", "image/png", "layer-1.png"),
-                ProviderImage(b"20x10;icc", "image/png", "layer-2.png"),
+            tuple(
+                ProviderImage(b"20x10;icc", "image/png", f"layer-{i}.png")
+                for i in range(options["num_layers"])
             ),
-            request_id="fal_1",
-            metadata={"seed": 7},
+            request_id="provider_1",
+            metadata={"seed": 7} if model is AIModelId.QWEN_IMAGE_LAYERED else {},
         )
 
 
@@ -79,7 +80,7 @@ def test_generation_and_native_conversation_are_persisted(
         workspace_id,
         "ai.image-work",
         AIProviderId.GOOGLE,
-        AIModelId.NANO_BANANA_2,
+        AIModelId.NANO_BANANA_3,
         "Create a campaign image",
         0,
         AIImageOptions(),
@@ -158,3 +159,86 @@ def test_qwen_decomposition_commits_semantic_layers(
     assert len(result.layers) == 2
     assert result.conversation is None
     assert result.operation.parameters["seed"] == 7
+
+
+@pytest.mark.parametrize("old_id", ["gpt-image-2", "gemini-3.1-flash-image", "gemini-3-pro-image"])
+def test_retired_project_records_remain_readable_but_cannot_resume(
+    service: tuple[ProjectService, str], tmp_path: Path, old_id: str
+) -> None:
+    projects, workspace = service
+    project = "old.image-work"
+    projects.create(workspace, project, "Old", 100, 50)
+    provider = AIProviderId.OPENAI if old_id.startswith("gpt") else AIProviderId.GOOGLE
+    adapter = FakeAdapter()
+    ai = AIService(projects, ProviderRegistry({provider: adapter}))
+    initial = ai.generate(
+        workspace, project, provider, None, "Label", 0, AIImageOptions(), add_as_layers=True
+    )
+    path = tmp_path / project / "manifest.json"
+    path.write_text(path.read_text().replace(initial.conversation.model.value, old_id))
+    saved = projects.inspect(workspace, project)
+    assert saved.assets[0].ai_provenance.model.value == old_id
+    assert saved.ai_conversations[0].model.value == old_id
+    assert saved.layers[0].asset_id == saved.assets[0].id
+    with pytest.raises(EditorError, match="retired"):
+        ai.continue_edit(
+            workspace,
+            project,
+            saved.ai_conversations[0].id,
+            "Edit",
+            1,
+            AIImageOptions(),
+            add_as_layers=False,
+        )
+    assert not adapter.edits
+
+
+def test_decomposition_by_model_can_keep_native_layers_as_assets(
+    service: tuple[ProjectService, str], tmp_path: Path
+) -> None:
+    projects, workspace = service
+    project = "native.image-work"
+    projects.create(workspace, project, "Layers", 20, 10)
+    (tmp_path / "source.png").write_text("20x10;icc")
+    _, asset, *_ = projects.import_asset(workspace, project, "source.png", 0)
+    ai = AIService(projects, ProviderRegistry({AIProviderId.GOOGLE: FakeAdapter()}))
+    result = ai.decompose_layers(
+        workspace,
+        project,
+        asset.id,
+        1,
+        LayerDecompositionOptions(num_layers=3, add_as_layers=False),
+        model=AIModelId.NANO_BANANA_3,
+    )
+    assert not result.layers and not result.manifest.layers
+    assert len(result.assets) == 3 and result.operation.engine == "google"
+    assert "guidance_scale" not in result.operation.parameters
+    assert result.operation.parameters["num_layers"] == 3
+    assert result.conversation is None
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "options"),
+    [
+        (AIProviderId.GOOGLE, AIModelId.QWEN_IMAGE_LAYERED, {}),
+        (AIProviderId.FAL, AIModelId.NANO_BANANA_3, {}),
+        (AIProviderId.GOOGLE, None, {"seed": 5}),
+        (AIProviderId.FAL, None, {"thinking_level": "high"}),
+    ],
+)
+def test_invalid_decomposition_options_fail_before_access(
+    service, provider, model, options
+) -> None:
+    projects, workspace = service
+    ai = AIService(projects, ProviderRegistry({}))
+    with pytest.raises(EditorError) as error:
+        ai.decompose_layers(
+            workspace,
+            "absent.image-work",
+            "missing",
+            0,
+            LayerDecompositionOptions(**options),
+            provider=provider,
+            model=model,
+        )
+    assert error.value.code in {"UNSUPPORTED_FEATURE", "INVALID_ARGUMENT"}

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from image_editor_plugin.errors import EditorError, invalid, unsupported
 from image_editor_plugin.models import (
+    AIBackground,
     AIImageOptions,
     AIModelId,
+    AIOutputFormat,
     AIProviderId,
     AIResolution,
 )
@@ -24,19 +27,9 @@ class OpenAIImageAdapter:
         self._http = http
 
     def generate(self, model: AIModelId, prompt: str, options: AIImageOptions) -> ProviderResult:
-        _require_model(model)
+        payload: dict[str, Any] = _parameters(model, prompt, options)
+        payload["n"] = options.num_images
         key = require_credential(("OPENAI_API_KEY",), "OpenAI")
-        payload: dict[str, Any] = {
-            "model": model.value,
-            "prompt": prompt,
-            "n": options.num_images,
-            "quality": options.quality.value,
-            "output_format": options.output_format.value,
-            "background": options.background.value,
-        }
-        size = _resolve_size(options)
-        if size:
-            payload["size"] = size
         response = self._http.post_json(
             _GENERATIONS_URL,
             {"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
@@ -55,21 +48,11 @@ class OpenAIImageAdapter:
         previous_request_id: str | None = None,
     ) -> ProviderResult:
         del previous_request_id
-        _require_model(model)
-        if not images:
-            raise invalid("OpenAI image editing requires at least one input image.")
+        fields = _parameters(model, prompt, options)
+        if not 1 <= len(images) <= 16:
+            raise invalid("OpenAI image editing requires 1–16 input images.")
+        fields["n"] = str(options.num_images)
         key = require_credential(("OPENAI_API_KEY",), "OpenAI")
-        fields = {
-            "model": model.value,
-            "prompt": prompt,
-            "n": str(options.num_images),
-            "quality": options.quality.value,
-            "output_format": options.output_format.value,
-            "background": options.background.value,
-        }
-        size = _resolve_size(options)
-        if size:
-            fields["size"] = size
         files = [("image[]", (image.filename, image.data, image.mime_type)) for image in images]
         if mask is not None:
             files.append(("mask", (mask.filename, mask.data, mask.mime_type)))
@@ -85,12 +68,36 @@ class OpenAIImageAdapter:
         self, model: AIModelId, image: ProviderImage, options: dict[str, Any]
     ) -> ProviderResult:
         del model, image, options
-        raise unsupported("OpenAI does not provide Qwen Image Layered decomposition.")
+        raise unsupported("OpenAI does not support layer decomposition in this plugin.")
 
 
-def _require_model(model: AIModelId) -> None:
-    if model is not AIModelId.GPT_IMAGE_2:
-        raise unsupported("The OpenAI adapter only supports gpt-image-2.")
+def _parameters(model: AIModelId, prompt: str, options: AIImageOptions) -> dict[str, str]:
+    if model not in {AIModelId.GPT_IMAGE_2_6_SUNBURST, AIModelId.GPT_IMAGE_2_6_FLARE}:
+        raise unsupported("Choose GPT-Image-2.6 Sunburst or Flare for OpenAI.")
+    if options.output_format is AIOutputFormat.SVG:
+        raise unsupported("Layered SVG generation requires Nano Banana 3.")
+    if options.thinking_level is not None:
+        raise invalid("Use complexity for GPT-Image-2.6.")
+    if options.resolution in {AIResolution.HALF_K, AIResolution.EIGHT_K}:
+        raise invalid("GPT-Image-2.6 supports 1K, 2K, 4K or custom dimensions.")
+    if (
+        options.background is AIBackground.TRANSPARENT
+        and options.output_format is not AIOutputFormat.PNG
+    ):
+        raise invalid("Transparent backgrounds require PNG output.")
+    parameters = {
+        "model": model.value,
+        "prompt": prompt,
+        "quality": options.quality.value,
+        "output_format": options.output_format.value,
+        "background": options.background.value,
+    }
+    if options.complexity is not None:
+        parameters["complexity"] = options.complexity
+    size = _resolve_size(options)
+    if size:
+        parameters["size"] = size
+    return parameters
 
 
 def _resolve_size(options: AIImageOptions) -> str | None:
@@ -98,9 +105,10 @@ def _resolve_size(options: AIImageOptions) -> str | None:
         width, height = options.width, options.height
     elif options.aspect_ratio:
         left, right = (float(value) for value in options.aspect_ratio.split(":"))
+        if left <= 0 or right <= 0 or not 1 / 3 <= left / right <= 3:
+            raise invalid("GPT-Image-2.6 aspect ratio must be between 1:3 and 3:1.")
         long_edge = {
             None: 1024,
-            AIResolution.HALF_K: 1024,
             AIResolution.ONE_K: 1024,
             AIResolution.TWO_K: 2048,
             AIResolution.FOUR_K: 3840,
@@ -110,11 +118,17 @@ def _resolve_size(options: AIImageOptions) -> str | None:
             width, height = long_edge, round(long_edge / ratio)
         else:
             width, height = round(long_edge * ratio), long_edge
-        width = max(256, round(width / 16) * 16)
-        height = max(256, round(height / 16) * 16)
+        # Fit the requested shape inside the pixel budget before snapping to the grid.
+        if width * height < 655_360:
+            scale = (655_360 / (width * height)) ** 0.5
+            width, height = math.ceil(width * scale / 16) * 16, math.ceil(height * scale / 16) * 16
+        elif width * height > 8_294_400:
+            scale = (8_294_400 / (width * height)) ** 0.5
+            width, height = int(width * scale / 16) * 16, int(height * scale / 16) * 16
+        else:
+            width, height = round(width / 16) * 16, round(height / 16) * 16
     elif options.resolution is not None:
         edge = {
-            AIResolution.HALF_K: 1024,
             AIResolution.ONE_K: 1024,
             AIResolution.TWO_K: 2048,
             AIResolution.FOUR_K: 2880,
@@ -133,7 +147,7 @@ def _resolve_size(options: AIImageOptions) -> str | None:
         or not 655_360 <= pixels <= 8_294_400
     ):
         raise invalid(
-            "GPT Image 2 size must use 16-pixel increments, stay within 3840px and a 3:1 "
+            "GPT-Image-2.6 size must use 16-pixel increments, stay within 3840px and a 3:1 "
             "ratio, and contain 655,360-8,294,400 pixels."
         )
     return f"{width}x{height}"

@@ -1,6 +1,6 @@
 [project]
 name = "image-editor-plugin"
-version = "0.9.4"
+version = "0.11.0"
 description = "Web-grounded image discovery, AI generation, and deterministic editing for Codex"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -15,6 +15,8 @@ dependencies = [
   "Pillow>=11,<13",
   "psd-tools>=1.19,<2",
   "fonttools>=4.60,<5",
+  "resvg-py>=0.6,<1",
+  "defusedxml>=0.7,<1",
 ]
 
 [project.optional-dependencies]

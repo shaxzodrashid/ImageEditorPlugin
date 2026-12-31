@@ -27,8 +27,12 @@ description: Edit PNG/JPEG assets deterministically or with conversational AI in
      an AI provider. If model setup is missing, relay the exact preflight remediation command.
 6. Use `ai_edit_image` only for semantic changes. Name what must change and what must remain
    unchanged. Select a model that declares `edit`; never use Grok Imagine for editing.
+   For a hosted SVG conversion, use Google Nano Banana 3 with one input and
+   `options.output_format: "svg"`. Use no mask or conversation. Check the returned
+   `text_layer_ids` and font warnings before editing text locally with `layer_edit`.
 7. Supply `mask_asset_id` to hosted AI only when the user requests that hosted semantic edit and
-   the model declares `inpaint`. Local `selection_mask` assets are otherwise applied by
+   the model declares `inpaint`. GPT-Image-2.6 uses an alpha PNG. Nano Banana 3 uses a
+   matching binary PNG with white marking editable areas. Local `selection_mask` assets are applied by
    `background_remove` and remain local.
 8. Continue refinement with `ai_continue_edit` and the returned conversation ID. Preserve
    every intermediate generated asset; never overwrite the source or a previous turn.

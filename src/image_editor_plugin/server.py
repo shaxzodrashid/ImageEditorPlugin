@@ -7,7 +7,7 @@ import platform
 import shutil
 import sys
 import tempfile
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -95,28 +95,29 @@ PROVIDER_OPERATIONS = (
     "AI image generation",
     "conversational AI image editing",
     "masked AI editing where supported",
-    "Qwen semantic layer decomposition",
+    "Nano Banana 3 and Qwen semantic layer decomposition",
+    "Nano Banana 3 layered SVG generation and conversion with editable text",
     "OpenAI web-grounded image search",
 )
 
 mcp = FastMCP(
     "image-editor",
     instructions=(
-        "Register one workspace, inspect assets and projects before editing, prefer deterministic "
-        "tools for exact changes, select AI models through ai_model_catalog, use image_search for "
-        "source-attributed web visuals, use expected_revision "
-        "for every mutation, preview and validate before export, never expose provider "
-        "credentials, and never infer overwrite consent."
+        "Register one workspace and inspect assets and projects before editing. Prefer "
+        "deterministic tools for exact changes. Managed workspaces support local editing only. "
+        "When provider tools are available, select AI models through ai_model_catalog and "
+        "use image_search for source-attributed web visuals. Use expected_revision for every "
+        "mutation. Preview and validate before export. Never expose provider credentials "
+        "or infer overwrite consent."
     ),
 )
 registry = WorkspaceRegistry()
 engine = ImageMagickEngine()
 font_service = FontService()
 projects = ProjectService(registry, engine, text_renderer=RichTextRenderer(font_service))
-provider_http = HttpProviderClient()
-providers = ProviderRegistry.default(provider_http)
+providers = ProviderRegistry.default()
 ai = AIService(projects, providers)
-image_search_service = OpenAIImageSearchService(provider_http)
+image_search_service = OpenAIImageSearchService(HttpProviderClient())
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -168,7 +169,7 @@ def system_capabilities() -> dict[str, Any]:
         lambda: {
             "outputs": {
                 "inputs": ["PNG", "JPEG"],
-                "outputs": ["PNG", "JPEG", "PSD"],
+                "outputs": ["PNG", "JPEG", "PSD", *(() if registry.managed else ("SVG",))],
                 "operations": [
                     "inspect",
                     "crop",
@@ -345,9 +346,11 @@ def ai_generate_image(
     expected_revision: int,
     model: AIModelId | None = None,
     options: AIImageOptions | None = None,
-    add_as_layers: bool = False,
+    add_as_layers: bool | None = None,
 ) -> dict[str, Any]:
-    """Generate image candidates, preserve provenance, and start an edit conversation."""
+    """Generate images. Google output_format svg creates a single-turn layered design
+    with editable text and a separate PNG preview. SVG defaults to adding project layers.
+    """
 
     def action() -> dict[str, Any]:
         result = ai.generate(
@@ -376,9 +379,11 @@ def ai_edit_image(
     model: AIModelId | None = None,
     options: AIImageOptions | None = None,
     mask_asset_id: str | None = None,
-    add_as_layers: bool = False,
+    add_as_layers: bool | None = None,
 ) -> dict[str, Any]:
-    """Semantically edit project assets and start a provider-aware conversation."""
+    """Edit project assets. Google output_format svg converts one unmasked asset into
+    a single-turn layered SVG. SVG defaults to adding editable project layers.
+    """
 
     def action() -> dict[str, Any]:
         result = ai.edit(
@@ -432,8 +437,12 @@ def ai_decompose_layers(
     source_asset_id: str,
     expected_revision: int,
     options: LayerDecompositionOptions | None = None,
+    provider: Literal[AIProviderId.GOOGLE, AIProviderId.FAL] | None = None,
+    model: Literal[AIModelId.NANO_BANANA_3, AIModelId.QWEN_IMAGE_LAYERED] | None = None,
 ) -> dict[str, Any]:
-    """Decompose one image into semantically ordered RGBA layers with Qwen Image Layered."""
+    """Split one asset into ordered PNG layers. Choose google for Nano Banana 3 (3–6
+    layers, background first) or fal for Qwen Image Layered (default, 1–10 layers).
+    """
 
     def action() -> dict[str, Any]:
         result = ai.decompose_layers(
@@ -442,6 +451,8 @@ def ai_decompose_layers(
             source_asset_id,
             expected_revision,
             options or LayerDecompositionOptions(),
+            provider=provider,
+            model=model,
         )
         return _ai_envelope(result)
 
@@ -1226,11 +1237,24 @@ def layer_inspection_resource(
 
 
 def _ai_envelope(result: AICommit) -> dict[str, Any]:
+    svg_outputs = {}
+    if result.assets and result.assets[0].layered_svg:
+        text_assets = {asset.id for asset in result.manifest.assets if asset.text_content}
+        svg_outputs = {
+            "layered_svg": result.assets[0].layered_svg,
+            "preview_asset_id": result.assets[0].id,
+            "text_layer_ids": [
+                layer.id
+                for layer in result.layers
+                if (layer.edits.source_asset_id if layer.edits else layer.asset_id) in text_assets
+            ],
+        }
     return {
         "project_id": result.manifest.project_id,
         "revision": result.manifest.revision,
         "operation_id": result.operation.id,
         "outputs": {
+            **svg_outputs,
             "assets": result.assets,
             "layers": result.layers,
             "conversation_id": result.conversation.id if result.conversation else None,

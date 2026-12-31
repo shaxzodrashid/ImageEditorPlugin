@@ -403,17 +403,26 @@ class AIProviderId(StrEnum):
 
 
 class AIModelId(StrEnum):
-    GPT_IMAGE_2 = "gpt-image-2"
-    NANO_BANANA_2 = "gemini-3.1-flash-image"
-    NANO_BANANA_PRO = "gemini-3-pro-image"
+    GPT_IMAGE_2_6_SUNBURST = "gpt-image-2.6-sunburst"
+    GPT_IMAGE_2_6_FLARE = "gpt-image-2.6-flare"
+    NANO_BANANA_3 = "gemini-nano-banana-3"
     SEEDREAM_5_PRO = "bytedance/seedream/v5/pro"
     GROK_IMAGINE = "xai/grok-imagine-image"
     QWEN_IMAGE_LAYERED = "fal-ai/qwen-image-layered"
 
 
+class RetiredAIModelId(StrEnum):
+    """Readable in saved projects, never offered as a tool input."""
+
+    GPT_IMAGE_2 = "gpt-image-2"
+    NANO_BANANA_2 = "gemini-3.1-flash-image"
+    NANO_BANANA_PRO = "gemini-3-pro-image"
+
+
 class AIOutputFormat(StrEnum):
     PNG = "png"
     JPEG = "jpeg"
+    SVG = "svg"
 
 
 class AIQuality(StrEnum):
@@ -421,6 +430,8 @@ class AIQuality(StrEnum):
     LOW = "low"
     MEDIUM = "medium"
     HIGH = "high"
+    XHIGH = "xhigh"
+    MAX = "max"
 
 
 class AIResolution(StrEnum):
@@ -428,11 +439,13 @@ class AIResolution(StrEnum):
     ONE_K = "1K"
     TWO_K = "2K"
     FOUR_K = "4K"
+    EIGHT_K = "8K"
 
 
 class AIBackground(StrEnum):
     AUTO = "auto"
     OPAQUE = "opaque"
+    TRANSPARENT = "transparent"
 
 
 class SearchContextSize(StrEnum):
@@ -557,7 +570,16 @@ class AIImageOptions(StrictModel):
     aspect_ratio: str | None = Field(default=None, pattern=r"^\d+(?:\.\d+)?:\d+(?:\.\d+)?$")
     resolution: AIResolution | None = None
     quality: AIQuality = AIQuality.AUTO
-    output_format: AIOutputFormat = AIOutputFormat.PNG
+    complexity: Literal["low", "medium", "high"] | None = Field(
+        default=None, description="GPT-Image-2.6 planning effort."
+    )
+    thinking_level: Literal["minimal", "medium", "high"] | None = Field(
+        default=None, description="Nano Banana 3 thinking level."
+    )
+    output_format: AIOutputFormat = Field(
+        default=AIOutputFormat.PNG,
+        description="SVG uses Nano Banana 3 single-turn layering with a PNG preview and live text.",
+    )
     background: AIBackground = AIBackground.AUTO
     num_images: int = Field(default=1, ge=1, le=4)
     safety_filter: bool = True
@@ -572,7 +594,18 @@ class AIImageOptions(StrictModel):
 class LayerDecompositionOptions(StrictModel):
     prompt: str | None = Field(default=None, max_length=4_000)
     negative_prompt: str = Field(default="", max_length=4_000)
-    num_layers: int = Field(default=4, ge=1, le=10)
+    num_layers: int = Field(
+        default=4,
+        ge=1,
+        le=10,
+        description="Target count including background. Google 3–6, Fal 1–10.",
+    )
+    resolution: Literal["1K", "2K", "4K", "8K"] | None = Field(
+        default=None, description="Nano Banana 3 output tier. Omit to follow the source."
+    )
+    thinking_level: Literal["minimal", "medium", "high"] | None = Field(
+        default=None, description="Nano Banana 3 only."
+    )
     num_inference_steps: int = Field(default=28, ge=1, le=100)
     guidance_scale: float = Field(default=5.0, ge=0.0, le=20.0)
     seed: int | None = Field(default=None, ge=0)
@@ -582,7 +615,7 @@ class LayerDecompositionOptions(StrictModel):
 
 class AIProvenance(StrictModel):
     provider: AIProviderId
-    model: AIModelId
+    model: AIModelId | RetiredAIModelId
     operation: str
     prompt: str
     input_asset_ids: list[str] = Field(default_factory=list)
@@ -607,7 +640,7 @@ class AIConversationTurn(StrictModel):
 class AIConversationRecord(StrictModel):
     id: str = Field(pattern=r"^cnv_[0-9a-f-]{36}$")
     provider: AIProviderId
-    model: AIModelId
+    model: AIModelId | RetiredAIModelId
     provider_session_id: str | None = Field(default=None, max_length=256)
     turns: list[AIConversationTurn] = Field(default_factory=list)
     created_at: datetime
@@ -629,6 +662,15 @@ class Canvas(StrictModel):
         return self
 
 
+class LayeredSVGSource(StrictModel):
+    """Immutable native design paired with the generated PNG preview."""
+
+    path: str = Field(pattern=r"^assets/generated/[0-9a-f]{64}\.svg$")
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    mime_type: Literal["image/svg+xml"] = "image/svg+xml"
+    text_count: int = Field(ge=0)
+
+
 class AssetRecord(StrictModel):
     id: str = Field(pattern=r"^ast_[0-9a-f-]{36}$")
     kind: AssetKind
@@ -648,6 +690,7 @@ class AssetRecord(StrictModel):
     created_at: datetime
     warnings: list[str] = Field(default_factory=list)
     ai_provenance: AIProvenance | None = None
+    layered_svg: LayeredSVGSource | None = None
     text_content: TextAssetContent | None = None
     vector_content: VectorAssetContent | None = None
 

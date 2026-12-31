@@ -45,14 +45,24 @@ recorded, and committed through an atomic manifest replacement.
 
 | Provider | Models | Credential |
 |---|---|---|
-| OpenAI | GPT Image 2 | `OPENAI_API_KEY` |
-| Google | Nano Banana 2, Nano Banana Pro | `GEMINI_API_KEY` |
+| OpenAI | GPT-Image-2.6 Sunburst (default) and Flare | `OPENAI_API_KEY` |
+| Google | Nano Banana 3 | `GEMINI_API_KEY` |
 | Fal AI | Seedream 5.0 Pro, Grok Imagine, Qwen Image Layered | `FAL_KEY` |
 
-GPT Image 2, both Nano Banana models, and Seedream support generation and editing.
-Grok Imagine is intentionally generation-only. Qwen Image Layered has a dedicated
-semantic decomposition tool. `ai_continue_edit` preserves native Google interaction state;
-stateless providers continue from the latest immutable result.
+GPT-Image-2.6 and Nano Banana 3 support generation, editing, masked edits, and transparent PNGs.
+Seedream supports generation and editing. Grok Imagine supports generation only.
+`ai_continue_edit` preserves Google interaction state and uses the latest immutable result
+for stateless providers.
+
+For [layered SVG with editable text](docs/AI_PROVIDERS.md#layered-svg-with-editable-text),
+call `ai_generate_image` or `ai_edit_image` with `provider: "google"` and
+`options.output_format: "svg"`. The native SVG and PNG preview are saved together.
+By default the plugin also adds separate artwork and editable text layers to the project.
+
+To split an existing or generated image, call `ai_decompose_layers` with `provider: "google"`.
+Nano Banana 3 returns a background and transparent foregrounds as 3–6 ordered pixel layers.
+You can edit them separately and export a layered PSD. Omitting both provider and model
+keeps the existing Fal Qwen workflow.
 
 Keys are read only when a provider tool runs. They are never returned, logged, or written
 to project manifests. Codex product authentication is separate from an
@@ -216,24 +226,40 @@ ProboxAI service and its Codex configuration untouched.
 
 ### Deploy to the hosted ProboxAI worker
 
-Use the app2 root Bash console with ProboxAI `v0.4.13` active. Set `editor_commit` to the full
-published Image Editor commit and run its managed rollout script.
+Run this in the app2 root Bash console after setting `editor` to the full published
+v0.11.0 commit. The active API must be ProboxAI v0.24.0 at
+`d0b0e32947173a9d78fe2605098559b8f55e246b` with the v0.9.4 editor or this release.
+Fetch both releases directly from GitHub on app2. If a fetch fails, repair GitHub access
+on the server and retry.
 
 ```bash
-set -euo pipefail
-editor_repo=/srv/proboxai/image-editor-src
-editor_commit=REPLACE_WITH_FULL_IMAGE_EDITOR_COMMIT
-editor_git() { git -c safe.directory="$editor_repo" -C "$editor_repo" "$@"; }
-editor_git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
-editor_git merge-base --is-ancestor "$editor_commit" refs/remotes/origin/main
-editor_git show "$editor_commit:deploy/app2/rollout-managed.sh" | bash -s -- "$editor_commit"
+(
+  set -euo pipefail
+  umask 077
+  editor=REPLACE_WITH_FULL_IMAGE_EDITOR_COMMIT
+  repo=$(mktemp -d)
+  trap 'rm -rf -- "$repo"' EXIT
+  git clone --quiet --no-checkout --depth 1 --branch v0.11.0 \
+    https://github.com/shaxzodrashid/ImageEditorPlugin.git "$repo"
+  test "$(git -C "$repo" cat-file -t refs/tags/v0.11.0)" = tag
+  test "$(git -C "$repo" rev-parse 'refs/tags/v0.11.0^{commit}')" = "$editor"
+  git -C "$repo" checkout --quiet --detach "$editor"
+  bash "$repo/deploy/app2/rollout-managed.sh" "$editor"
+)
 ```
 
-The rollout builds and tests the rootless worker overlay, keeps the hosted Marketplace package
-identity, and uses the existing app2 cutover for the same backend commit. Wait for queued or
-running turns to finish if the idle check stops the rollout. The public OpenAPI check requests a
-compressed response and allows up to three attempts of 180 seconds. The rollout verifies complete
-OpenAPI documents and the PSD inspection routes before printing `APP2_PSD_ROLLOUT=passed`.
+The script checks both annotated GitHub tags, builds from the pinned worker image and
+keeps the hosted marketplace, Video runtime, font service and Session CLI in place.
+Managed mode exposes 30 local tools. Provider calls, image search, model selection and
+Nano Banana 3 layer generation remain unavailable.
+
+The script tests the managed editor without network access, then checks Image Editor
+and Video imports and exports. It checks for active turns and employee leases before
+and after briefly stopping the API to switch worker image IDs. If busy, retry when idle.
+A failed local activation restores the previous settings from the printed private backup.
+A public health failure after local activation leaves the verified worker running.
+A repeat run checks the active image without another restart. Expect
+`APP2_IMAGE_EDITOR=passed` after public readiness succeeds.
 
 ## Safe workflow
 

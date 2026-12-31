@@ -40,6 +40,14 @@ Generated assets include provider, resolved model, operation, prompt, input/mask
 sanitized provider request ID, conversation ID, parent assets, non-secret parameters, and
 timestamp. Conversations contain ordered turns and the provider session identifier needed
 for native continuity. API keys and authorization headers are never project data.
+Schema `1.9.0` separates current image model IDs from historical IDs in provenance and
+conversations. Old models remain readable. To continue work from a retired model, start a
+new edit using its last output asset and a current model.
+
+Schema `1.10.0` adds optional `layered_svg` metadata to a generated PNG preview. It records
+the project-relative SVG path under `assets/generated/`, SHA-256, MIME type and live text
+element count. Project validation checks both files. SVG imports use the existing image and
+rich-text layer formats, so undo and redo apply to the entire insertion in one step.
 
 Rich-text assets are deterministic derived PNGs with transparent backgrounds. Their
 `text_layer_create` operation stores the validated ordered text runs (portable font family or a

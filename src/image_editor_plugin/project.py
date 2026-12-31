@@ -10,6 +10,7 @@ from statistics import median
 from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import Any, Literal
+from xml.etree import ElementTree as ET
 
 from filelock import FileLock, Timeout
 from PIL import Image
@@ -41,6 +42,7 @@ from .layer_edits import (
     shadow_placement,
 )
 from .layer_inspection import build_inspection, inspection_directory, publish_inspection
+from .layered_svg import parse_svg, project_parts
 from .models import (
     AIConversationRecord,
     AIConversationTurn,
@@ -61,6 +63,7 @@ from .models import (
     ImageFormat,
     ImageLayerContent,
     LayerEdits,
+    LayeredSVGSource,
     LayerPatch,
     LayerRecord,
     LayerTransform,
@@ -290,6 +293,10 @@ class ProjectService:
             try:
                 path = self._asset_path(project_dir, asset.path)
                 checked += 1
+                if asset.layered_svg:
+                    svg = self._asset_path(project_dir, asset.layered_svg.path)
+                    if sha256_file(svg) != asset.layered_svg.sha256:
+                        issues.append(f"Layered SVG checksum mismatch for {asset.id}.")
                 if sha256_file(path) != asset.sha256:
                     issues.append(f"Checksum mismatch for asset {asset.id}.")
             except EditorError:
@@ -427,6 +434,7 @@ class ProjectService:
         input_asset_ids: list[str],
         mask_asset_id: str | None,
         output_images: list[tuple[bytes, str]],
+        layered_svg: bytes | None = None,
         provider_request_id: str | None,
         provider_session_id: str | None,
         parameters: dict[str, Any],
@@ -450,6 +458,13 @@ class ProjectService:
                 raise invalid("The AI result would exceed the 1,024-asset project limit.")
             if add_as_layers and len(manifest.layers) + len(output_images) > MAX_LAYERS:
                 raise invalid("The AI result would exceed the 256-layer project limit.")
+            if layered_svg is not None and (
+                model is not AIModelId.NANO_BANANA_3
+                or len(output_images) != 1
+                or output_images[0][1] != "image/png"
+                or record_conversation
+            ):
+                raise invalid("A layered SVG requires a single Nano Banana 3 PNG preview.")
             if not output_images:
                 raise EditorError("PROVIDER_REJECTED", "The provider produced no usable image.")
             if any(
@@ -475,13 +490,16 @@ class ProjectService:
                     conversation = self._find_conversation(manifest, conversation_id)
                     if conversation.provider is not provider or conversation.model is not model:
                         raise conflict("The conversation provider or model no longer matches.")
-                    if provider_session_id:
-                        conversation.provider_session_id = provider_session_id
+                    # Without a new interaction ID, continue from the new asset, never a stale turn.
+                    conversation.provider_session_id = provider_session_id
 
             created_assets: list[AssetRecord] = []
             created_layers: list[LayerRecord] = []
             new_destinations: list[Path] = []
             provenance_parameters = _safe_provider_parameters(parameters)
+            stack_source = None
+            if operation_type == "ai_decompose_layers" and model is AIModelId.NANO_BANANA_3:
+                stack_source = self._find_asset(manifest, input_asset_ids[0])
             for index, (data, mime_type) in enumerate(output_images):
                 suffix = ".png" if mime_type.casefold() == "image/png" else ".jpg"
                 stage = self._stage_path(project_dir, suffix)
@@ -489,6 +507,13 @@ class ProjectService:
                     stage.write_bytes(data)
                     info = self.engine.inspect(stage)
                     actual = "image/png" if info.format.upper() == "PNG" else "image/jpeg"
+                    if stack_source and (
+                        actual != "image/png" or (index > 0 and not info.has_alpha)
+                    ):
+                        raise EditorError(
+                            "PROVIDER_REJECTED",
+                            "Nano Banana 3 layers require PNGs with alpha on every foreground.",
+                        )
                     if actual != mime_type.casefold():
                         raise EditorError(
                             "PROVIDER_REJECTED",
@@ -527,21 +552,45 @@ class ProjectService:
                         warnings=warnings,
                         ai_provenance=provenance,
                     )
+                    manifest.assets.append(asset)
+                    created_assets.append(asset)
+                    if layered_svg is not None:
+                        created_layers = self._store_layered_svg(
+                            project_dir,
+                            manifest,
+                            asset,
+                            layered_svg,
+                            new_destinations,
+                            add_as_layers,
+                        )
+                        ids = {layer.asset_id for layer in created_layers}
+                        created_assets.extend(item for item in manifest.assets if item.id in ids)
+                    elif add_as_layers:
+                        name = f"{model.value} {index + 1}"
+                        if stack_source:
+                            name = "Background" if index == 0 else f"Foreground {index}"
+                        layer = LayerRecord(
+                            id=self.id_provider("lyr"), name=name, asset_id=asset.id
+                        )
+                        # Preserve the original PNG when fitting layers to the source frame.
+                        if stack_source and (asset.width, asset.height) != (
+                            stack_source.width,
+                            stack_source.height,
+                        ):
+                            self._append_transform(
+                                project_dir,
+                                manifest,
+                                layer,
+                                ResizeEdit(width=stack_source.width, height=stack_source.height),
+                                new_destinations,
+                            )
+                        manifest.layers.append(layer)
+                        created_layers.append(layer)
                 except Exception:
                     _remove_files(new_destinations)
                     raise
                 finally:
                     stage.unlink(missing_ok=True)
-                manifest.assets.append(asset)
-                created_assets.append(asset)
-                if add_as_layers:
-                    layer = LayerRecord(
-                        id=self.id_provider("lyr"),
-                        name=f"{model.value} {index + 1}",
-                        asset_id=asset.id,
-                    )
-                    manifest.layers.append(layer)
-                    created_layers.append(layer)
 
             now = self.time_provider()
             if conversation is not None:
@@ -583,6 +632,80 @@ class ProjectService:
                 _remove_files(new_destinations)
                 raise
             return manifest, created_assets, conversation, operation, created_layers
+
+    def _store_layered_svg(
+        self,
+        project_dir: Path,
+        manifest: ProjectManifest,
+        preview: AssetRecord,
+        data: bytes,
+        new_paths: list[Path],
+        add_as_layers: bool,
+    ) -> list[LayerRecord]:
+        root = parse_svg(data)
+        stage = self._stage_path(project_dir, ".svg")
+        try:
+            ET.ElementTree(root).write(stage, encoding="utf-8", xml_declaration=True)
+            digest = sha256_file(stage)
+            relative = f"assets/generated/{digest}.svg"
+            destination = project_dir / relative
+            if destination.exists():
+                if sha256_file(self._asset_path(project_dir, relative)) != digest:
+                    raise EditorError("PROJECT_INVALID", "A stored SVG is damaged.")
+            else:
+                os.replace(stage, destination)
+                new_paths.append(destination)
+            preview.layered_svg = LayeredSVGSource(
+                path=relative, sha256=digest, text_count=sum(1 for _ in root.iter("text"))
+            )
+        finally:
+            stage.unlink(missing_ok=True)
+
+        if not preview.layered_svg.text_count:
+            preview.warnings.append("Google returned an SVG without live text elements.")
+        layers: list[LayerRecord] = []
+        if not add_as_layers:
+            return layers
+        for part in project_parts(root, manifest.canvas, self.text_renderer, preview.warnings):
+            if len(manifest.layers) >= MAX_LAYERS:
+                raise invalid("The SVG would exceed the project layer limit.")
+            if part.text:
+                asset = self._store_text_asset(
+                    project_dir, manifest, part.text, part.name, new_paths
+                )
+                baseline = self.text_renderer.first_baseline(part.text)
+            else:
+                assert part.pixels is not None
+                baseline = 0
+                plate = self._stage_path(project_dir, ".png")
+                try:
+                    part.pixels.save(plate, format="PNG")
+                    asset = self._store_rendered_asset(
+                        project_dir,
+                        manifest,
+                        plate,
+                        new_paths,
+                        self.engine.inspect(plate),
+                        part.name,
+                        sha256_json({"svg": digest, "layer": len(layers)}),
+                    )
+                finally:
+                    plate.unlink(missing_ok=True)
+            layer = LayerRecord(id=self.id_provider("lyr"), name=part.name, asset_id=asset.id)
+            placed = asset
+            if part.angle:
+                placed = self._append_transform(
+                    project_dir, manifest, layer, RotateEdit(degrees=part.angle), new_paths
+                )
+            layer.x, layer.y = part.origin(
+                asset.width, asset.height, baseline, (placed.width, placed.height)
+            )
+            manifest.layers.append(layer)
+            layers.append(layer)
+        if not layers:
+            raise EditorError("PROVIDER_REJECTED", "Google returned no visible SVG layers.")
+        preview.warnings = list(dict.fromkeys(preview.warnings))
+        return layers
 
     def find_ai_conversation(
         self,

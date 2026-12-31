@@ -24,6 +24,7 @@ class ModelDescriptor:
         return {
             "provider": self.provider.value,
             "model": self.model.value,
+            "default": self.model is DEFAULT_MODELS[self.provider],
             "display_name": self.display_name,
             "operations": sorted(self.operations),
             "credential_environment": list(self.credential_environment),
@@ -36,45 +37,45 @@ class ModelDescriptor:
         }
 
 
-MODEL_CATALOG: dict[AIModelId, ModelDescriptor] = {
-    AIModelId.GPT_IMAGE_2: ModelDescriptor(
+def _gpt_image(model: AIModelId, variant: str) -> ModelDescriptor:
+    return ModelDescriptor(
         AIProviderId.OPENAI,
-        AIModelId.GPT_IMAGE_2,
-        "GPT Image 2",
+        model,
+        f"GPT-Image-2.6 {variant}",
         frozenset({"generate", "edit", "inpaint", "continue"}),
         ("OPENAI_API_KEY",),
-        10,
+        16,
         ("png", "jpeg"),
-        ("custom up to 3840px",),
+        ("1K", "2K", "4K", "custom up to 3840px"),
         False,
-        False,
-        ("Image inputs always use high fidelity.", "Transparent backgrounds are unsupported."),
-    ),
-    AIModelId.NANO_BANANA_2: ModelDescriptor(
-        AIProviderId.GOOGLE,
-        AIModelId.NANO_BANANA_2,
-        "Nano Banana 2",
-        frozenset({"generate", "edit", "continue"}),
-        ("GEMINI_API_KEY",),
-        10,
-        ("png", "jpeg"),
-        ("0.5K", "1K", "2K", "4K"),
         True,
-        False,
-        ("Recommended general-purpose Google image model.",),
-    ),
-    AIModelId.NANO_BANANA_PRO: ModelDescriptor(
+        (
+            "Transparent output requires PNG. Masked edits use a matching alpha PNG.",
+            "Complexity supports low, medium and high. Quality supports up to max.",
+        ),
+    )
+
+
+MODEL_CATALOG: dict[AIModelId, ModelDescriptor] = {
+    AIModelId.GPT_IMAGE_2_6_SUNBURST: _gpt_image(AIModelId.GPT_IMAGE_2_6_SUNBURST, "Sunburst"),
+    AIModelId.GPT_IMAGE_2_6_FLARE: _gpt_image(AIModelId.GPT_IMAGE_2_6_FLARE, "Flare"),
+    AIModelId.NANO_BANANA_3: ModelDescriptor(
         AIProviderId.GOOGLE,
-        AIModelId.NANO_BANANA_PRO,
-        "Nano Banana Pro",
-        frozenset({"generate", "edit", "continue"}),
+        AIModelId.NANO_BANANA_3,
+        "Nano Banana 3",
+        frozenset({"generate", "edit", "inpaint", "continue", "decompose", "svg_layering"}),
         ("GEMINI_API_KEY",),
-        6,
-        ("png", "jpeg"),
-        ("1K", "2K", "4K"),
+        14,
+        ("png", "jpeg", "svg"),
+        ("1K", "2K", "4K", "8K"),
         True,
-        False,
-        ("Premium model for complex professional asset production.",),
+        True,
+        (
+            "Transparent output requires PNG. Hard masks use white for editable pixels.",
+            "ai_decompose_layers with provider google splits one asset into 3–6 ordered PNGs.",
+            "Use output_format svg to generate or convert one image with editable text. "
+            "Single turn, 1K or 2K, no mask. Includes a separate PNG preview.",
+        ),
     ),
     AIModelId.SEEDREAM_5_PRO: ModelDescriptor(
         AIProviderId.FAL,
@@ -118,8 +119,8 @@ MODEL_CATALOG: dict[AIModelId, ModelDescriptor] = {
 }
 
 DEFAULT_MODELS = {
-    AIProviderId.OPENAI: AIModelId.GPT_IMAGE_2,
-    AIProviderId.GOOGLE: AIModelId.NANO_BANANA_2,
+    AIProviderId.OPENAI: AIModelId.GPT_IMAGE_2_6_SUNBURST,
+    AIProviderId.GOOGLE: AIModelId.NANO_BANANA_3,
     AIProviderId.FAL: AIModelId.SEEDREAM_5_PRO,
 }
 

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.11.0 — Layered SVG with editable text
+
+- Generate a native Nano Banana 3 SVG from a prompt or convert one project image.
+- Keep the SVG and PNG preview together. Import named artwork and live text into the
+  project in one revision. Edit the text locally and retain Type layers in PSD exports.
+- Resolve local macOS fonts for imported typography. Report font substitutions.
+- Update the app2 worker rollout for ProboxAI v0.24.0. Managed workspaces keep the
+  existing offline tool set and marketplace launcher.
+
+## 0.10.0 — GPT-Image-2.6 and Nano Banana 3
+
+- Replace the OpenAI and Google image choices with GPT-Image-2.6 Sunburst and Flare
+  and Nano Banana 3. Schema 1.9 keeps historical model records readable.
+- Support transparent PNGs, model-specific planning controls and Nano Banana 3 hard masks.
+- Add Google to `ai_decompose_layers` for native ordered PNG stacks with editable placement.
+  Calls without a provider or model still use Fal Qwen.
+
 ## 0.9.4 — Managed Google Fonts
 
 - Search and render Google Fonts through a separate service in managed Linux

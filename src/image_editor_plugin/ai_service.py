@@ -4,17 +4,19 @@ from dataclasses import dataclass
 from typing import Any
 
 from .constants import MAX_AI_INPUTS, MAX_AI_PROMPT_CHARACTERS
-from .errors import conflict, invalid
+from .errors import EditorError, conflict, invalid, unsupported
 from .models import (
     AIConversationRecord,
     AIImageOptions,
     AIModelId,
+    AIOutputFormat,
     AIProviderId,
     AssetRecord,
     LayerDecompositionOptions,
     LayerRecord,
     OperationRecord,
     ProjectManifest,
+    RetiredAIModelId,
 )
 from .project import ProjectService
 from .providers.base import ProviderImage, ProviderResult
@@ -47,11 +49,13 @@ class AIService:
         expected_revision: int,
         options: AIImageOptions,
         *,
-        add_as_layers: bool,
+        add_as_layers: bool | None,
     ) -> AICommit:
         prompt = _validate_prompt(prompt)
         descriptor = resolve_model(provider, model)
         require_operation(descriptor, "generate")
+        if options.output_format is AIOutputFormat.SVG:
+            require_operation(descriptor, "svg_layering")
         self.projects.read_ai_assets(workspace_id, project_path, [], expected_revision)
         result = self.providers.adapter(provider).generate(descriptor.model, prompt, options)
         return self._commit(
@@ -84,11 +88,15 @@ class AIService:
         options: AIImageOptions,
         *,
         mask_asset_id: str | None,
-        add_as_layers: bool,
+        add_as_layers: bool | None,
     ) -> AICommit:
         prompt = _validate_prompt(prompt)
         descriptor = resolve_model(provider, model)
         require_operation(descriptor, "inpaint" if mask_asset_id else "edit")
+        if options.output_format is AIOutputFormat.SVG:
+            require_operation(descriptor, "svg_layering")
+            if mask_asset_id or len(input_asset_ids) != 1:
+                raise invalid("Convert one source image to SVG without a mask.")
         if not 1 <= len(input_asset_ids) <= min(MAX_AI_INPUTS, descriptor.maximum_inputs):
             raise invalid(
                 f"{descriptor.display_name} requires 1-{descriptor.maximum_inputs} input images."
@@ -103,7 +111,7 @@ class AIService:
         if mask_asset_id:
             mask_record, mask_data = records[-1]
             first = source_records[0][0]
-            if (
+            if provider is AIProviderId.OPENAI and (
                 mask_record.mime_type != "image/png"
                 or not mask_record.has_alpha
                 or mask_record.width != first.width
@@ -150,9 +158,16 @@ class AIService:
         add_as_layers: bool,
     ) -> AICommit:
         prompt = _validate_prompt(prompt)
+        if options.output_format is AIOutputFormat.SVG:
+            raise unsupported("Layered SVG is single-turn. Use ai_generate_image or ai_edit_image.")
         _, conversation = self.projects.find_ai_conversation(
             workspace_id, project_path, conversation_id, expected_revision
         )
+        if isinstance(conversation.model, RetiredAIModelId):
+            raise unsupported(
+                f"{conversation.model.value} has been retired from the plugin.",
+                "Start ai_edit_image with the latest output asset and a current model.",
+            )
         descriptor = resolve_model(conversation.provider, conversation.model)
         require_operation(descriptor, "continue")
         if not conversation.turns:
@@ -201,23 +216,41 @@ class AIService:
         source_asset_id: str,
         expected_revision: int,
         options: LayerDecompositionOptions,
+        *,
+        provider: AIProviderId | None = None,
+        model: AIModelId | None = None,
     ) -> AICommit:
-        descriptor = resolve_model(AIProviderId.FAL, AIModelId.QWEN_IMAGE_LAYERED)
+        # Preserve the existing Fal destination when neither selector is supplied.
+        if provider is None:
+            provider = AIProviderId.GOOGLE if model is AIModelId.NANO_BANANA_3 else AIProviderId.FAL
+        if provider is AIProviderId.FAL and model is None:
+            model = AIModelId.QWEN_IMAGE_LAYERED
+        descriptor = resolve_model(provider, model)
         require_operation(descriptor, "decompose")
+        google_fields = {"resolution", "thinking_level"}
+        if provider is AIProviderId.GOOGLE:
+            allowed = google_fields | {"prompt", "num_layers", "add_as_layers"}
+            if options.model_dump(exclude_defaults=True).keys() - allowed:
+                raise invalid(
+                    "Seed, inference, guidance, negative prompt and safety options are Fal-only."
+                )
+            values = options.model_dump(mode="json", include=allowed, exclude_none=True)
+        else:
+            if options.resolution or options.thinking_level:
+                raise invalid("Resolution and thinking_level require Nano Banana 3.")
+            values = options.model_dump(mode="json", exclude=google_fields)
         _, records = self.projects.read_ai_assets(
             workspace_id, project_path, [source_asset_id], expected_revision
         )
         source = _provider_image(*records[0])
-        values = options.model_dump(mode="json")
-        result = self.providers.adapter(AIProviderId.FAL).decompose(
-            descriptor.model, source, values
-        )
+        result = self.providers.adapter(provider).decompose(descriptor.model, source, values)
+        values["returned_layers"] = len(result.images)
         prompt = options.prompt or "Decompose the source image into semantic RGBA layers."
         return self._commit(
             workspace_id,
             project_path,
             expected_revision,
-            AIProviderId.FAL,
+            provider,
             descriptor.model,
             "ai_decompose_layers",
             prompt,
@@ -246,9 +279,16 @@ class AIService:
         parameters: dict[str, Any],
         conversation_id: str | None,
         record_conversation: bool,
-        add_as_layers: bool,
+        add_as_layers: bool | None,
         stateful: bool,
     ) -> AICommit:
+        svg = parameters.get("output_format") == AIOutputFormat.SVG
+        if add_as_layers is None:
+            add_as_layers = svg
+        if svg:
+            if not result.layered_svg:
+                raise EditorError("PROVIDER_REJECTED", "Missing native layered SVG.")
+            record_conversation = stateful = False
         safe_parameters = {
             **parameters,
             **result.metadata,
@@ -265,6 +305,7 @@ class AIService:
             input_asset_ids=input_asset_ids,
             mask_asset_id=mask_asset_id,
             output_images=[(image.data, image.mime_type) for image in result.images],
+            layered_svg=result.layered_svg,
             provider_request_id=result.request_id,
             provider_session_id=result.request_id if stateful else None,
             parameters=safe_parameters,
@@ -277,7 +318,9 @@ class AIService:
 
 def _provider_image(asset: AssetRecord, data: bytes) -> ProviderImage:
     filename = asset.source_name or f"{asset.id}.png"
-    return ProviderImage(data=data, mime_type=asset.mime_type, filename=filename)
+    return ProviderImage(
+        data=data, mime_type=asset.mime_type, filename=filename, size=(asset.width, asset.height)
+    )
 
 
 def _validate_prompt(value: str) -> str:

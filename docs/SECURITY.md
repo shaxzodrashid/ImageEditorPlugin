@@ -32,6 +32,10 @@
   returns booleans only; keys never enter prompts, responses, provenance, or logs.
 - Provider-returned images are size-bounded, decoded, inspected, media-type checked, staged,
   and committed only if the expected project revision still matches.
+- Layered SVG responses are parsed with DTDs, entities and external references disabled.
+  The plugin validates a bounded subset of passive SVG, checks embedded raster types and
+  sizes, then serializes the accepted tree. Project artwork is rendered with resvg.
+  Text matching only queries installed fonts. No provider-specified font URL is fetched.
 - AI tools are non-idempotent and do not automatically retry POST requests, avoiding duplicate
   paid generations after an ambiguous network failure.
 - `image_search` is read-only but open-world. It sends only the caller's query and declared search

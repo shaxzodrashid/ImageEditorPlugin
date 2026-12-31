@@ -333,6 +333,7 @@ def _local_font_paths() -> list[Path]:
         Path("C:/Windows/Fonts"),
         Path("/usr/share/fonts"),
         Path("/usr/local/share/fonts"),
+        Path("/System/Library/Fonts/Supplemental"),
         Path("/Library/Fonts"),
     )
     paths: list[Path] = []

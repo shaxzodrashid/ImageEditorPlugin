@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 
+from image_editor_plugin.constants import GOOGLE_IMAGE_TIMEOUT_SECONDS
 from image_editor_plugin.models import AIProviderId
 
 from .base import ImageProviderAdapter, ProviderHttp
@@ -22,7 +23,10 @@ class ProviderRegistry:
         return cls(
             {
                 AIProviderId.OPENAI: OpenAIImageAdapter(client),
-                AIProviderId.GOOGLE: GoogleImageAdapter(client),
+                # Native layer decomposition can take several minutes.
+                AIProviderId.GOOGLE: GoogleImageAdapter(
+                    http or HttpProviderClient(GOOGLE_IMAGE_TIMEOUT_SECONDS)
+                ),
                 AIProviderId.FAL: FalImageAdapter(client),
             }
         )

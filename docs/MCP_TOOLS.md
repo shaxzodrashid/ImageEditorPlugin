@@ -14,7 +14,7 @@ All tools return one envelope with `ok`, `job_id: null`, identifiers, `outputs`,
 | `ai_generate_image` | Generates candidates and starts a provenance-linked conversation |
 | `ai_edit_image` | Edits one or more immutable assets, optionally with a supported mask |
 | `ai_continue_edit` | Continues from provider state or the latest generated asset |
-| `ai_decompose_layers` | Uses Qwen Image Layered to create semantic RGBA assets/layers |
+| `ai_decompose_layers` | Splits one asset into ordered PNG layers with Nano Banana 3 or Qwen Image Layered |
 | `project_create` | Creates a revision-zero `.image-work` directory |
 | `project_inspect` | Returns the validated manifest and current layer edit settings |
 | `project_update` | Changes the name or canvas background |
@@ -235,9 +235,17 @@ is validated against the catalog before a network request. `AIImageOptions` prov
 format, quality, aspect, resolution, and candidate-count controls; unsupported combinations
 return `UNSUPPORTED_FEATURE` or `INVALID_ARGUMENT` rather than silently dropping options.
 
-By default, generated candidates remain assets until the caller selects one. Set
+For Google [layered SVG](AI_PROVIDERS.md#layered-svg-with-editable-text), set
+`options.output_format` to `svg` on `ai_generate_image` or a single-input `ai_edit_image`.
+The result includes `layered_svg`, `preview_asset_id` and `text_layer_ids`. Editable layers
+are added by default for SVG. Set `add_as_layers: false` to keep only the source and preview.
+
+By default, generated raster candidates remain assets until the caller selects one. Set
 `add_as_layers: true` only when every returned image should be inserted immediately.
-Qwen decomposition defaults to adding its ordered RGBA outputs as project layers.
+For `ai_decompose_layers`, choose `provider: "google"` for Nano Banana 3. Selecting
+`model: "gemini-nano-banana-3"` alone also works. Omitting both selectors keeps Fal Qwen.
+Decomposition inserts the full stack by default. Set `options.add_as_layers` to `false`
+to save only assets. See [native layer options](AI_PROVIDERS.md#native-png-layers).
 
 Gradient text created with schema 1.7 retains an auxiliary glyph atlas, so PSD export does not
 need to load the original fonts. The receiving editor still needs matching fonts for faithful

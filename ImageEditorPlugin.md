@@ -1384,7 +1384,8 @@ Each provider adapter declares:
 
 ### 14.2 OpenAI adapter
 
-The OpenAI adapter uses `gpt-image-2` and supports:
+The OpenAI adapter uses `gpt-image-2.6-sunburst` by default and also accepts
+`gpt-image-2.6-flare`. Both support
 
 - image generation;
 - whole-image editing;
@@ -1401,21 +1402,21 @@ The plugin requests lossless PNG by default. Provider output is stored
 immutably, decoded and inspected before commit, and kept in its declared PNG or
 JPEG form for deterministic composition.
 
-GPT Image 2 masked edits require an alpha PNG matching the first input image.
-The adapter does not send `input_fidelity` because this model always processes
-image inputs at high fidelity. Transparent output is not advertised for this
-model.
+GPT-Image-2.6 masked edits require an alpha PNG matching the first input image.
+Both variants support transparent PNG output, planning complexity, and quality
+settings through `max`.
 
 ### 14.3 Google and Fal adapters
 
 The Google adapter uses the Interactions API and supports:
 
-- Nano Banana 2 (`gemini-3.1-flash-image`);
-- Nano Banana Pro (`gemini-3-pro-image`);
-- generation and reference-image editing;
-- native multi-turn continuation through `previous_interaction_id`;
-- provider-defined aspect ratios and 0.5K/1K/2K/4K resolution tiers where
-  supported by the selected model.
+- Nano Banana 3 (`gemini-nano-banana-3`)
+- Generation, transparent PNG output, reference-image editing and binary PNG masks
+- Native multi-turn continuation through `previous_interaction_id`
+- Provider-defined aspect ratios and 1K, 2K, 4K and 8K resolution tiers
+- Native decomposition into 3–6 ordered PNG layers via `ai_decompose_layers`
+- Single-turn layered SVG generation and one-image conversion, a separate PNG preview,
+  and editable project text via `options.output_format: "svg"`
 
 The Fal adapter supports:
 
@@ -2110,8 +2111,8 @@ and golden tests.
 
 - Provider interface.
 - Secure provider configuration.
-- GPT Image 2 generation, edit, and masked-edit adapter.
-- Nano Banana 2 and Nano Banana Pro generation/edit adapters.
+- GPT-Image-2.6 Sunburst and Flare generation, edit, and masked-edit adapters.
+- Nano Banana 3 generation, editing, hard masks and native layer decomposition.
 - Seedream 5.0 Pro generation/edit adapter.
 - Generation-only Grok Imagine adapter.
 - Qwen Image Layered decomposition adapter.

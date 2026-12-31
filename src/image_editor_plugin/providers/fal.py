@@ -8,6 +8,7 @@ from image_editor_plugin.models import (
     AIBackground,
     AIImageOptions,
     AIModelId,
+    AIOutputFormat,
     AIProviderId,
     AIQuality,
     AIResolution,
@@ -71,14 +72,14 @@ class FalImageAdapter:
         if model is AIModelId.GROK_IMAGINE:
             raise unsupported(
                 "Grok Imagine is generation-only in this plugin.",
-                "Choose Seedream 5.0 Pro, GPT Image 2, or a Nano Banana model for edits.",
+                "Choose Seedream 5.0 Pro, GPT-Image-2.6, or Nano Banana 3 for edits.",
             )
         if model is not AIModelId.SEEDREAM_5_PRO:
             raise unsupported(f"{model.value} does not support conversational Fal editing.")
         if mask is not None:
             raise unsupported(
                 "Seedream 5.0 Pro editing does not expose a standalone mask parameter.",
-                "Provide an annotated reference image or use GPT Image 2 for "
+                "Provide an annotated reference image or use GPT-Image-2.6 for "
                 "mask-based inpainting.",
             )
         if not 1 <= len(images) <= 10:
@@ -163,6 +164,12 @@ class FalImageAdapter:
 
 
 def _validate_common_options(options: AIImageOptions) -> None:
+    if options.output_format is AIOutputFormat.SVG:
+        raise unsupported("Layered SVG generation requires Nano Banana 3.")
+    if options.complexity is not None or options.thinking_level is not None:
+        raise invalid("Fal models do not support complexity or thinking_level.")
+    if options.resolution is AIResolution.EIGHT_K:
+        raise invalid("Fal models in this plugin do not support 8K output.")
     if options.quality is not AIQuality.AUTO:
         raise invalid("Fal models do not expose the unified quality setting.")
     if options.background is not AIBackground.AUTO:

@@ -137,6 +137,9 @@ async def smoke(root: Path, workspace: Path | None = None) -> None:
             imagemagick_available = preflight["imagemagick"]["available"]
             if not managed or not imagemagick_available:
                 raise RuntimeError("Managed runtime or required ImageMagick delegates unavailable")
+            capabilities = (await call_editor(session, "system_capabilities", {}))["outputs"]
+            if preflight["ai_providers"]["configured"] or "SVG" in capabilities["outputs"]:
+                raise RuntimeError("Managed runtime advertised provider credentials or SVG output")
             await managed_workflow(session, workspace)
         print(f"MCP stdio smoke passed with {len(names)} tools.")
 

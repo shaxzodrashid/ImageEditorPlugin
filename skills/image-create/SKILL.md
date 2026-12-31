@@ -12,7 +12,16 @@ description: Generate new professional images with OpenAI, Google, or Fal models
 3. Choose only a model whose catalog operations match the request:
    - Prefer the provider's default when the user has no quality, latency, or model preference.
    - Use Grok Imagine only for generation.
-   - Use Qwen Image Layered only through `ai_decompose_layers`.
+   - Use GPT-Image-2.6 Sunburst for precise edits or Flare for quick iterations.
+   - For editable typography or native layered SVG, select Google Nano Banana 3,
+     set `options.output_format` to `svg` and use `add_as_layers: true`. Quote the exact
+     text and request separate named artwork groups. Inspect `text_layer_ids`, compare
+     with the separate PNG preview and report the original SVG path. Edit text locally
+     with `layer_edit`. SVG is single-turn, so skip conversational continuation.
+   - For native Nano Banana 3 raster layers, generate or import the source first. Pass its asset ID
+     to `ai_decompose_layers` with `provider: "google"` and request 3–6 layers including the
+     background. Name the groups to separate in `options.prompt`. Check the composite.
+   - Use Qwen Image Layered only through `ai_decompose_layers` with `provider: "fal"`.
 4. Resolve aspect ratio, resolution, candidate count, format, and quality before calling
    `ai_generate_image`. Keep the provider safety filter enabled.
 5. Generate candidates with `add_as_layers: false` unless every result should enter the

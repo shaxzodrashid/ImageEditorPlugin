@@ -11,6 +11,7 @@ class ProviderImage:
     data: bytes
     mime_type: str
     filename: str
+    size: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -18,6 +19,7 @@ class ProviderResult:
     images: tuple[ProviderImage, ...]
     request_id: str | None = None
     revised_prompt: str | None = None
+    layered_svg: bytes | None = None
     metadata: dict[str, str | int | float | bool | None] = field(default_factory=dict)
 
 

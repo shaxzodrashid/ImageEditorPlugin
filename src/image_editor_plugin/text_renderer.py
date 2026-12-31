@@ -174,6 +174,10 @@ class RichTextRenderer:
             atlas,
         )
 
+    def first_baseline(self, options: RichTextLayerOptions) -> int:
+        """Top-of-layer to baseline distance for SVG text placement."""
+        return options.padding + self._layout(options)[0].ascent
+
     def _layout(self, options: RichTextLayerOptions) -> list[_Line]:
         if not "".join(run.text for run in options.runs).strip():
             raise invalid("Rich text must contain at least one non-whitespace character.")
@@ -314,6 +318,12 @@ def _font_candidates(family: TextFontFamily, bold: bool, italic: bool) -> tuple[
     else:
         base = "DejaVuSansMono"
         windows = f"consola{'z' if bold and italic else 'b' if bold else 'i' if italic else ''}.ttf"
+    mac = {
+        TextFontFamily.SANS: "Arial",
+        TextFontFamily.SERIF: "Times New Roman",
+        TextFontFamily.MONO: "Courier New",
+    }[family]
+    mac += (" Bold" if bold else "") + (" Italic" if italic else "") + ".ttf"
     filename = f"{base}{('-' + suffix) if suffix else ''}.ttf"
     candidates = [
         filename,
@@ -321,6 +331,7 @@ def _font_candidates(family: TextFontFamily, bold: bool, italic: bool) -> tuple[
         str(Path("/usr/share/fonts/truetype/dejavu") / filename),
         str(Path("/usr/local/share/fonts") / filename),
         str(Path("/Library/Fonts") / filename),
+        str(Path("/System/Library/Fonts/Supplemental") / mac),
     ]
     usable: list[str] = []
     for candidate in candidates:

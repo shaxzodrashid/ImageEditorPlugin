@@ -9,7 +9,7 @@
         "image-editor-mcp"
       ],
       "cwd": ".",
-      "tool_timeout_sec": 130
+      "tool_timeout_sec": 360
     }
   }
 }

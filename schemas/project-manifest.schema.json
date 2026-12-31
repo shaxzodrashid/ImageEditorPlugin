@@ -12,7 +12,15 @@
           "$ref": "#/$defs/AIProviderId"
         },
         "model": {
-          "$ref": "#/$defs/AIModelId"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AIModelId"
+            },
+            {
+              "$ref": "#/$defs/RetiredAIModelId"
+            }
+          ],
+          "title": "Model"
         },
         "provider_session_id": {
           "anyOf": [
@@ -126,9 +134,9 @@
     },
     "AIModelId": {
       "enum": [
-        "gpt-image-2",
-        "gemini-3.1-flash-image",
-        "gemini-3-pro-image",
+        "gpt-image-2.6-sunburst",
+        "gpt-image-2.6-flare",
+        "gemini-nano-banana-3",
         "bytedance/seedream/v5/pro",
         "xai/grok-imagine-image",
         "fal-ai/qwen-image-layered"
@@ -143,7 +151,15 @@
           "$ref": "#/$defs/AIProviderId"
         },
         "model": {
-          "$ref": "#/$defs/AIModelId"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AIModelId"
+            },
+            {
+              "$ref": "#/$defs/RetiredAIModelId"
+            }
+          ],
+          "title": "Model"
         },
         "operation": {
           "title": "Operation",
@@ -358,6 +374,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/AIProvenance"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "layered_svg": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LayeredSVGSource"
             },
             {
               "type": "null"
@@ -921,6 +948,40 @@
       "title": "LayerRecord",
       "type": "object"
     },
+    "LayeredSVGSource": {
+      "additionalProperties": false,
+      "description": "Immutable native design paired with the generated PNG preview.",
+      "properties": {
+        "path": {
+          "pattern": "^assets/generated/[0-9a-f]{64}\\.svg$",
+          "title": "Path",
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        },
+        "mime_type": {
+          "const": "image/svg+xml",
+          "default": "image/svg+xml",
+          "title": "Mime Type",
+          "type": "string"
+        },
+        "text_count": {
+          "minimum": 0,
+          "title": "Text Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "text_count"
+      ],
+      "title": "LayeredSVGSource",
+      "type": "object"
+    },
     "LevelsEdit": {
       "additionalProperties": false,
       "properties": {
@@ -1136,6 +1197,16 @@
       ],
       "title": "ResolvedTextFont",
       "type": "object"
+    },
+    "RetiredAIModelId": {
+      "description": "Readable in saved projects, never offered as a tool input.",
+      "enum": [
+        "gpt-image-2",
+        "gemini-3.1-flash-image",
+        "gemini-3-pro-image"
+      ],
+      "title": "RetiredAIModelId",
+      "type": "string"
     },
     "RichTextLayerOptions": {
       "additionalProperties": false,
@@ -2166,12 +2237,12 @@
   "additionalProperties": false,
   "properties": {
     "schema_version": {
-      "default": "1.8.0",
+      "default": "1.10.0",
       "title": "Schema Version",
       "type": "string"
     },
     "plugin_version": {
-      "default": "0.9.4",
+      "default": "0.11.0",
       "title": "Plugin Version",
       "type": "string"
     },
